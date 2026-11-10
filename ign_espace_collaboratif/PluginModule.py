@@ -9,7 +9,7 @@ from .PluginPath import resources_path
 from qgis.PyQt.QtCore import QCoreApplication, Qt
 from qgis.PyQt.QtWidgets import QAction, QMenu, QMessageBox, QToolButton, QApplication
 from qgis.PyQt.QtGui import QIcon
-from qgis.core import QgsProject, QgsMapLayer, QgsVectorLayerEditBuffer, Qgis
+from qgis.core import QgsProject, QgsMapLayer, QgsVectorLayerEditBuffer, Qgis, QgsTask
 from builtins import str
 from .core.BBox import BBox
 from .core.WfsPost import WfsPost
@@ -48,34 +48,25 @@ class RipartPlugin:
         self.helpMenu = None
         self.__context = None
         self.__dlgConfigure = None
+        self.__project = QgsProject.instance()
+        self.__projectSignalsConnected = False
+        self.__connectedLayerIds = set()
         self.__ripartLogger = PluginLogger("RipartPlugin")
         self.__logger = self.__ripartLogger.getPluginLogger()
         # Save reference to the QGIS interface
         self.iface = iface
-        self.config = QAction(QIcon(str(resources_path('config.png'))), u"Configurer le plugin",
-                              self.iface.mainWindow())
-        self.help = QAction(QIcon(str(resources_path('Book.png'))), "Ouvrir le manuel utilisateur du plugin",
-                            self.iface.mainWindow())
-        self.log = QAction(QIcon(str(resources_path('Log.png'))), "Ouvrir le fichier de log du plugin",
-                           self.iface.mainWindow())
-        self.about = QAction(QIcon(str(resources_path('About.png'))), "A propos du plugin",
-                             self.iface.mainWindow())
+        self.config = None
+        self.help = None
+        self.log = None
+        self.about = None
 
         # initialize plugin directory
         self.plugin_dir = os.path.dirname(__file__)
 
-        # La toolbar du plugin
+        # La toolbar et les actions sont créées dans initGui().
+        self.toolbar = None
         self.actions = []
         self.menu = self.__translate(u'&IGN_Espace_Collaboratif')
-        self.toolbar = self.iface.addToolBar(u'RipartPlugin')
-        self.toolbar.setObjectName(u'RipartPlugin')
-
-        # En fin de chargement du projet ou à l'ajout d'une couche, il y a connexion de signaux
-        # - quand le nom de la couche est changé
-        # - quand des mises à jour ont été effectuées sur la couche
-        self.iface.projectRead.connect(self.__connectProjectRead)
-        QgsProject.instance().layerWasAdded.connect(self._connectLayerWasAdded)
-        QgsProject.instance().layerRemoved.connect(self._connectLayerRemoved)
 
     def _connectLayerRemoved(self, layerId) -> None:
         """
@@ -85,7 +76,8 @@ class RipartPlugin:
         :param layerId: l'identifiant de la couche QGIS
         :type layerId: str
         """
-        layer = QgsProject.instance().mapLayer(layerId)
+        self.__connectedLayerIds.discard(layerId)
+        layer = self.__project.mapLayer(layerId)
         # Attention la couche n'existe peut-être plus
         if layer is None:
             return
@@ -238,6 +230,7 @@ class RipartPlugin:
             pass
         layer.nameChanged.connect(self.__connectNameChanged)
         layer.beforeCommitChanges.connect(self.__connectBeforeCommitChanges)
+        self.__connectedLayerIds.add(layer.id())
 
     # TODO Mélanie remettre en service ?
     def __doSynchroWithTableOfTables(self) -> None:
@@ -543,7 +536,8 @@ class RipartPlugin:
             return
         self.__context.iface.messageBar().clearWidgets()
         errorMessage = "{} : {}".format(message, str(exception))
-        self.__logger.error(errorMessage)
+        self.__logger.error(
+            "%s failed (exception type=%s).", message, type(exception).__name__)
 
         if self.__isSessionExpiredError(exception):
             reply = QMessageBox.question(
@@ -610,6 +604,12 @@ class RipartPlugin:
         """
         Create the menu entries and toolbar icons inside the QGIS GUI.
         """
+        if self.toolbar is not None:
+            return
+
+        self.toolbar = self.iface.addToolBar(u'RipartPlugin')
+        self.toolbar.setObjectName(u'RipartPlugin')
+
         icon_path = str(resources_path('connect.png'))
         self.__addAction(
             icon_path,
@@ -690,24 +690,39 @@ class RipartPlugin:
             status_tip=self.__translate(u'Mettre à jour les couches Espace collaboratif'),
             parent=self.iface.mainWindow())
 
+        main_window = self.iface.mainWindow()
+        self.config = QAction(QIcon(str(resources_path('config.png'))), u"Configurer le plugin", main_window)
+        self.help = QAction(QIcon(str(resources_path('Book.png'))),
+                            "Ouvrir le manuel utilisateur du plugin", main_window)
+        self.log = QAction(QIcon(str(resources_path('Log.png'))),
+                           "Ouvrir le fichier de log du plugin", main_window)
+        self.about = QAction(QIcon(str(resources_path('About.png'))), "A propos du plugin", main_window)
+
         self.config.triggered.connect(self.__configurePlugin)
         self.config.setStatusTip(self.__translate(u"Ouvre la fenêtre de configuration du plugin."))
         self.about.triggered.connect(self.__ripAbout)
         self.help.triggered.connect(self.__showHelp)
         self.log.triggered.connect(self.__showLog)
 
-        self.helpMenu = QMenu("Aide")
+        self.helpMenu = QMenu("Aide", self.toolbar)
         self.helpMenu.addAction(self.config)
         self.helpMenu.addAction(self.help)
         self.helpMenu.addAction(self.log)
         self.helpMenu.addAction(self.about)
-        self.toolButton2 = QToolButton()
+        self.toolButton2 = QToolButton(self.toolbar)
         self.toolButton2.setMenu(self.helpMenu)
         self.toolButton2.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.toolButton2.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.toolButton2.setText("Aide")
 
         self.toolbar.addWidget(self.toolButton2)
+
+        self.iface.projectRead.connect(self.__connectProjectRead)
+        self.__project.layerWasAdded.connect(self._connectLayerWasAdded)
+        self.__project.layerRemoved.connect(self._connectLayerRemoved)
+        self.__projectSignalsConnected = True
+        if self.__project.fileName():
+            self.__connectProjectRead()
 
     # def __testProcessAndWriteToGpkg(self):
     #     if not self.__doConnexion(False):
@@ -877,6 +892,13 @@ class RipartPlugin:
             # Connexion à l'Espace collaboratif
             if not self.__doConnexion(False):
                 return
+            if self.__context.hasActiveBackgroundTasks():
+                self.__context.iface.messageBar().pushMessage(
+                    "Information",
+                    "Une opération de téléchargement est déjà en cours.",
+                    level=Qgis.MessageLevel.Info,
+                    duration=5)
+                return
             # Un utilisateur sans groupe ne peut télécharger les couches de contribution directe
             if self.__context.getUserCommunity() is None or self.__context.getUserCommunity().getId() == -1:
                 message = "Action impossible, un utilisateur sans groupe ne peut pas télécharger de couches " \
@@ -885,29 +907,42 @@ class RipartPlugin:
                 self.__logger.warning(messageLogger)
                 QMessageBox.information(self.__context.iface.mainWindow(), cst.IGNESPACECO, message)
                 return
-            # Les requêtes peuvent être longues
-            messageProgress = "Récupération des couches pour le groupe {}".format(
-                self.__context.getUserCommunity().getName())
-            progress = DynamicProgressBar(1, messageProgress)
-            # Il faut aller chercher les layers appartenant au groupe de l'utilisateur
             params = {'url': self.__context.urlHostEspaceCo, 'tokentype': self.__context.getTokenType(),
                       'tokenaccess': self.__context.getTokenAccess(), 'proxies': self.__context.getProxies()}
             community = Community(params)
-            page = 1
-            limit = 20
-            listLayers = community.extractLayers(self.__context.getUserCommunity().getId(), page, limit)
-            progress.setValue(1)
-            if listLayers is None or len(listLayers) == 0:
-                raise Exception(u"Votre communauté n'a pas paramétré sa carte, il n'y a pas de données à charger.")
-            # et les présenter à l'utilisateur pour qu'il fasse son choix de travail
-            dlgChargerGuichet = FormChargerGuichet(self.__context, listLayers, community)
-            # L'utilisateur a cliqué sur le bouton Annuler ou la croix du dialogue
-            if dlgChargerGuichet.bRejected:
-                return
-            # Affichage de la boite
-            dlgChargerGuichet.exec()
-            PluginHelper.refreshAllLayers()
-            progress.close()
+            community_id = self.__context.getUserCommunity().getId()
+
+            def fetch_layers(task):
+                if task.isCanceled():
+                    return None
+                return community.extractLayers(
+                    community_id, 1, 20, raise_on_error=True, task=task)
+
+            def layers_finished(exception, result=None):
+                if self.__context is None:
+                    return
+                if task.isCanceled():
+                    return
+                if exception:
+                    self.__sendMessageBarException(
+                        'PluginModule.__downloadLayersFromMyCommunity', exception)
+                    return
+                if result is None or len(result) == 0:
+                    QMessageBox.information(
+                        self.__context.iface.mainWindow(),
+                        cst.IGNESPACECO,
+                        "Votre communauté n'a pas paramétré sa carte, il n'y a pas de données à charger.")
+                    return
+                dlgChargerGuichet = FormChargerGuichet(self.__context, result, community)
+                if dlgChargerGuichet.bRejected:
+                    return
+                dlgChargerGuichet.exec()
+
+            task = QgsTask.fromFunction(
+                "Récupération des couches de la communauté",
+                fetch_layers,
+                on_finished=layers_finished)
+            self.__context.registerBackgroundTask(task)
 
         except Exception as e:
             self.__sendMessageBarException('PluginModule.__downloadLayersFromMyCommunity', e)
@@ -1107,36 +1142,70 @@ class RipartPlugin:
 
     def unload(self) -> None:
         """
-        Fonction nécessaire au bon chargement du plugin
+        Libère les signaux, actions et widgets enregistrés par le plugin.
         """
-        logs = logging.Logger.manager.loggerDict
-        for lg in logs:
-            logger = logs[lg]
-            if isinstance(logger, logging.Logger):
-                handlers = logger.handlers
-                cntHandlers = len(logger.handlers)
-                for i in range(cntHandlers - 1, -1, -1):
-                    try:
-                        if os.path.basename(handlers[i].name.baseFilename)[-10:] == u"plugin_espaceco.log":
-                            handlers[i].close()
-                            logger.removeHandler(handlers[i])
-                    except AttributeError as e:
-                        continue
+        if self.__context is not None:
+            self.__context.cancelBackgroundTasks()
 
-        logdir = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'logs')
-        if os.path.exists(logdir):
-            for f in os.listdir(logdir):
-                file = open(os.path.join(logdir, f), 'r+')
-                file.close()
+        if self.__projectSignalsConnected:
+            for signal, slot in (
+                    (self.iface.projectRead, self.__connectProjectRead),
+                    (self.__project.layerWasAdded, self._connectLayerWasAdded),
+                    (self.__project.layerRemoved, self._connectLayerRemoved)):
                 try:
-                    os.remove(os.path.join(logdir, f))
-                except Exception as e:
-                    self.__logger.error(format(e))
+                    signal.disconnect(slot)
+                except (TypeError, RuntimeError) as e:
+                    self.__logger.warning("Unable to disconnect plugin signal: {}".format(e))
+            self.__projectSignalsConnected = False
 
-        """Removes the plugin menu item and icon from QGIS GUI."""
+        for layer_id in self.__connectedLayerIds:
+            layer = self.__project.mapLayer(layer_id)
+            if layer is None:
+                continue
+            for signal, slot in (
+                    (layer.nameChanged, self.__connectNameChanged),
+                    (layer.beforeCommitChanges, self.__connectBeforeCommitChanges)):
+                try:
+                    signal.disconnect(slot)
+                except (TypeError, RuntimeError) as e:
+                    self.__logger.warning("Unable to disconnect layer signal: {}".format(e))
+        self.__connectedLayerIds.clear()
+
         for action in self.actions:
-            self.iface.removePluginMenu(
-                self.__translate(u'&IGN_Espace_Collaboratif'),
-                action)
+            self.iface.removePluginMenu(self.menu, action)
             self.iface.removeToolBarIcon(action)
-        del self.toolbar
+            action.deleteLater()
+        self.actions.clear()
+
+        for action in (self.config, self.help, self.log, self.about):
+            if action is not None:
+                action.deleteLater()
+
+        if self.toolbar is not None:
+            self.iface.mainWindow().removeToolBar(self.toolbar)
+            self.toolbar.deleteLater()
+            self.toolbar = None
+
+        self.toolButton2 = None
+        self.helpMenu = None
+        self.config = None
+        self.help = None
+        self.log = None
+        self.about = None
+
+        if Contexte.instance is self.__context:
+            self.__context.restoreProxyEnvironment()
+            Contexte.instance = None
+        elif self.__context is not None:
+            self.__context.restoreProxyEnvironment()
+        self.__context = None
+
+        log_path = self.__ripartLogger.getLogpath()
+        if log_path:
+            for logger in logging.Logger.manager.loggerDict.values():
+                if not isinstance(logger, logging.Logger):
+                    continue
+                for handler in logger.handlers[:]:
+                    if getattr(handler, "baseFilename", None) == log_path:
+                        logger.removeHandler(handler)
+                        handler.close()

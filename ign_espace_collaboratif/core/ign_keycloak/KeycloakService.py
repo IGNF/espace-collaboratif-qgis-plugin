@@ -8,8 +8,10 @@ import json
 
 from qgis.core import QgsBlockingNetworkRequest
 from qgis.PyQt.QtNetwork import QNetworkRequest, QSslConfiguration, QSslSocket
-from qgis.PyQt.QtCore import QUrl
+from qgis.PyQt.QtCore import Qt, QUrl
+from qgis.PyQt.QtWidgets import QMessageBox
 
+from ..PluginLogger import PluginLogger
 from .KeycloakAuthListener import KeycloakAuthListener
 
 
@@ -29,6 +31,7 @@ class KeycloakService:
         self.client_secret = client_secret
         self.ssl_verify = ssl_verify
         self.proxies = proxies
+        self.logger = PluginLogger("KeycloakService").getPluginLogger()
 
         self.ip = "127.0.0.1"
         self.port = 7070
@@ -64,13 +67,14 @@ class KeycloakService:
 
         auth_url = "{}realms/{}/protocol/openid-connect/auth?{}".format(self.base_uri, self.realm_name, params_encoded)
 
-        print(
-            "The following link should be opened in your default browser automatically."
-            + " If not, please visit the link manually and enter your credentials."
-        )
-        print(f"--> '{auth_url}'")
-
-        webbrowser.open(auth_url, new=0, autoraise=True)
+        if not webbrowser.open(auth_url, new=0, autoraise=True):
+            dialog = QMessageBox()
+            dialog.setWindowTitle("Authentification Espace collaboratif")
+            dialog.setIcon(QMessageBox.Icon.Warning)
+            dialog.setText("Impossible d'ouvrir automatiquement le navigateur.")
+            dialog.setInformativeText("Copiez ce lien dans votre navigateur :\n{}".format(auth_url))
+            dialog.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            dialog.exec()
         keycloak_response = KeycloakAuthListener.listen(self.ip, self.port)
         if state != keycloak_response["state"][0]:
             raise Exception("Authentication failed, invalid state")
@@ -92,15 +96,11 @@ class KeycloakService:
         self._code_verifier = None
 
         token_url = "{}realms/{}/protocol/openid-connect/token".format(self.base_uri, self.realm_name)
-        print("[KeycloakService] POST token exchange → {}".format(token_url))
-        print("[KeycloakService] Proxy: {}".format(self.proxies or 'none (system)'))
-
         status, text = self._send(token_url, data=data)
-        print("[KeycloakService] Token response: status={}".format(status))
     
         if status != 200:
-            print("[KeycloakService] Token error body: {}".format(text[:500]))
-            raise Exception("Failed to get access token: {}".format(text))
+            self.logger.error("Token exchange failed (HTTP status %s).", status)
+            raise Exception("Failed to get access token (HTTP status {}).".format(status))
 
         return json.loads(text)
     
@@ -117,11 +117,6 @@ class KeycloakService:
         params_encoded = urllib.parse.urlencode({"client_id": self.client_id})
         logout_url = "{}realms/{}/protocol/openid-connect/logout?{}".format(self.base_uri, self.realm_name,
                                                                             params_encoded)
-        print(
-            "The following link should be opened in your default browser automatically. "
-            "If not, please visit the link manually to logout."
-        )
-        print(f"--> '{logout_url}'")
         webbrowser.open(logout_url, new=0, autoraise=True)
 
     def get_well_known_config(self) -> dict:

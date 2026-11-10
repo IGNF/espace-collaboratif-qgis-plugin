@@ -1,6 +1,6 @@
 import time
 import json
-from qgis.core import QgsCoordinateReferenceSystem
+from qgis.core import QgsCoordinateReferenceSystem, QgsGeometry
 from .HttpRequest import HttpRequest
 from .SQLiteManager import SQLiteManager
 from .PluginLogger import PluginLogger
@@ -40,8 +40,12 @@ class WfsGet(object):
             self.sridProject = parameters['sridProject']
         if PluginHelper.keyExist('sridLayer', parameters):
             self.sridLayer = parameters['sridLayer']
-        if PluginHelper.keyExist('bbox', parameters):
-            self.bbox = parameters['bbox']
+        self.bbox = parameters.get('bbox')
+        self.bboxString = parameters.get('bboxString')
+        self.workAreaWkt = parameters.get('workAreaWkt')
+        self.task = parameters.get('task')
+        self.progressBase = parameters.get('progressBase', 0.0)
+        self.progressSpan = parameters.get('progressSpan', 100.0)
         self.parametersGcmsGet = {}
         if PluginHelper.keyExist('detruit', parameters):
             self.bDetruit = parameters['detruit']
@@ -56,6 +60,10 @@ class WfsGet(object):
                                             'sridTarget': self.sridProject, 'sridSource': self.sridLayer,
                                             'isBduni': self.isBduni, 'is3D': self.is3D,
                                             'geometryType': ""}
+        if parameters.get('databasePath') is not None:
+            self.parametersForInsertsInTable['databasePath'] = parameters['databasePath']
+        if parameters.get('transformContext') is not None:
+            self.parametersForInsertsInTable['transformContext'] = parameters['transformContext']
         if PluginHelper.keyExist('databaseid', parameters):
             self.databaseid = parameters['databaseid']
         if PluginHelper.keyExist('tableid', parameters):
@@ -78,7 +86,7 @@ class WfsGet(object):
         self.__setTypeName()
         if self.numrec != 0:
             self.__setNumrec()
-        if self.bbox is not None:
+        if self.bbox is not None or self.bboxString is not None:
             self.__setBBox()
         if self.bDetruit or self.numrec != 0:
             self.__setFilter(filterDelete=False, numrec=self.numrec, skipDetruit=skipDetruitFilter) # phase de test pour voir si plus rapide de récupérer détruits et non-détruits en une seule passe (skipDetruitFilter=True) ou pas (skipDetruitFilter=False)
@@ -137,6 +145,8 @@ class WfsGet(object):
         start = time.time()
         totalRows = 0
         requestCount = 0
+        if self.task is not None and self.task.isCanceled():
+            raise RuntimeError("Layer download was cancelled.")
         if maxNumrec is not None:
             pass  # Fourni par l'appelant, pas de requête réseau supplémentaire
         elif not self.isBduni:
@@ -145,18 +155,17 @@ class WfsGet(object):
             # Try to get maxNumrec, but don't block extraction if it fails
             try:
                 maxNumrec = self.getMaxNumrec()
-                print("[INFO] {} | maxNumrec: {}".format(self.layerName, maxNumrec))
+                self.__logger.debug("Retrieved max-numrec for WFS layer.")
             except Exception as e:
-                print("[WARNING] {} | getMaxNumrec failed, defaulting to 0: {}".format(self.layerName, str(e)))
-                self.__logger.warning("getMaxNumrec failed: {}, continuing with 0".format(str(e)))
+                self.__logger.warning(
+                    "Unable to retrieve max-numrec (exception type=%s); using 0.",
+                    type(e).__name__)
                 maxNumrec = 0
 
         mode = "Extraction" if bExtraction else "Synchronisation"
-        print("[{}] Layer: {} | URL: {} | Mode: {}".format(
-            mode.upper(), self.layerName, self.url, mode))
-        self.__logger.info("Starting {} for layer: {}".format(mode, self.layerName))
+        self.__logger.info("Starting WFS %s.", mode)
 
-        sqliteManager = SQLiteManager()
+        sqliteManager = SQLiteManager(self.parametersForInsertsInTable.get('databasePath'))
         MAX_RETRIES = 4  # Balanced for proxy issues
         RETRY_DELAY = 2  # Base seconds between retries
         proxy_failures = 0
@@ -164,6 +173,8 @@ class WfsGet(object):
         PROXY_FAILURE_THRESHOLD = 2  # Disable proxy after this many failures
         
         while True:
+            if self.task is not None and self.task.isCanceled():
+                raise RuntimeError("Layer download was cancelled.")
             requestCount += 1
             
             # Retry logic with exponential backoff for transient errors
@@ -180,14 +191,24 @@ class WfsGet(object):
                 if attempt > 1:
                     # Progressive delays: 2s, 4s, 6s
                     delay = RETRY_DELAY * attempt
-                    print("[RETRY] {} | Request #{} attempt {}/{} (delay: {}s)".format(
-                        self.layerName, requestCount, attempt, MAX_RETRIES, delay))
-                    time.sleep(delay)
+                    self.__logger.debug(
+                        "Retrying WFS request (request %s, attempt %s/%s).",
+                        requestCount, attempt, MAX_RETRIES)
+                    if self.task is None:
+                        time.sleep(delay)
+                    else:
+                        for _ in range(delay * 10):
+                            if self.task.isCanceled():
+                                raise RuntimeError("Layer download was cancelled.")
+                            time.sleep(0.1)
+
+                if self.task is not None and self.task.isCanceled():
+                    raise RuntimeError("Layer download was cancelled.")
                 
                 # Try without proxy after 2 failed proxy attempts
                 if attempt == 3 and proxy_failures >= 2 and using_proxy:
-                    print("[PROXY] {} | Switching to direct connection (proxy failed {} times)".format(
-                        self.layerName, proxy_failures))
+                    self.__logger.warning(
+                        "WFS proxy failed repeatedly; retrying directly.")
                     current_proxies = None
                 
                 response = HttpRequest.nextRequest(self.url, headers=self.headers, proxies=current_proxies,
@@ -204,9 +225,7 @@ class WfsGet(object):
                 else:
                     # Detailed error information
                     errorReason = response.get('reason', 'Unknown error')
-                    errorUrl = response.get('url', 'N/A')
                     errorCode = response.get('code', 'N/A')
-                    errorDetails = response.get('details', 'N/A')
                     is_proxy_error = response.get('is_proxy_error', False)
                     
                     if is_proxy_error:
@@ -219,18 +238,25 @@ class WfsGet(object):
                     
                     if attempt == MAX_RETRIES:
                         message += "[WfsGet.py::gcms_get::nextRequest] {0} : {1}".format(response['status'], errorReason[:200])
-                        print("[ERROR] {} - Request failed after {} attempts: {} (code: {})".format(
-                            self.layerName, MAX_RETRIES, errorReason[:200], errorCode))
-                        self.__logger.error("Request failed after {} retries: {}".format(MAX_RETRIES, message))
+                        self.__logger.error(
+                            "WFS request failed after %s attempts (status=%s).",
+                            MAX_RETRIES, errorCode)
                         break
             
             # If all retries failed, exit the loop
             if response['status'] == 'error':
+                if self.task is not None:
+                    raise RuntimeError(
+                        "WFS request failed (HTTP status {}).".format(
+                            response.get('code', 'unknown')))
                 return maxNumrec, message
 
             featuresReceived = len(response['features'])
-            print("[PROGRESS] {} | Request #{}: {} features (offset: {})".format(
-                self.layerName, requestCount, featuresReceived, self.parametersGcmsGet.get('offset', 0)))
+            if self.task is not None:
+                self.task.setDescription(
+                    "Téléchargement de {} : {} objets reçus".format(self.layerName, totalRows + featuresReceived))
+                pageProgress = 1.0 - 1.0 / (requestCount + 1)
+                self.task.setProgress(self.progressBase + self.progressSpan * pageProgress)
             
             if featuresReceived == 0 and response['stop']:
                 break
@@ -242,10 +268,9 @@ class WfsGet(object):
                 features_to_insert = response['features']
                 if bExtraction is True:
                     features_to_insert = self.__filterFeaturesWithWorkArea(response['features'])
-                    print("[FILTER] {} | Geometric filter: {}/{} features kept".format(
-                        self.layerName, len(features_to_insert), featuresReceived))
                 
-                insertedRows = sqliteManager.insertRowsInTable(self.parametersForInsertsInTable, features_to_insert)
+                insertedRows = sqliteManager.insertRowsInTable(
+                    self.parametersForInsertsInTable, features_to_insert, self.task)
                 totalRows += insertedRows
                 
                 # Memory cleanup - release references
@@ -267,13 +292,13 @@ class WfsGet(object):
                         cursor.close()
                         connection.close()
                     except Exception as e:
-                        self.__logger.warning("Could not preload cleabs: {}".format(e))
+                        self.__logger.warning(
+                            "Unable to preload local feature identifiers (exception type=%s).",
+                            type(e).__name__)
                         existingCleabs = set()
                 elif 'existingCleabs' not in locals():
                     existingCleabs = set()
                 
-                processedInBatch = 0
-                deletedInBatch = 0
                 featuresToInsert = []
                 cleabsToDelete = []
                 cleabsDestroyed = []
@@ -287,7 +312,6 @@ class WfsGet(object):
                         if featureCleabs in existingCleabs:
                             cleabsDestroyed.append(featureCleabs)
                             existingCleabs.discard(featureCleabs)
-                        deletedInBatch += 1
                         continue
                     
                     if featureCleabs in existingCleabs:
@@ -299,8 +323,6 @@ class WfsGet(object):
                         featuresToInsert.append(feature)
                         existingCleabs.add(featureCleabs)  # Ajouter au cache
                     
-                    processedInBatch += 1
-                
                 # Suppression en batch des objets détruits
                 if cleabsDestroyed:
                     SQLiteManager.deleteRowsInTableBDUni(self.layerName, cleabsDestroyed)
@@ -314,11 +336,6 @@ class WfsGet(object):
                     insertedRows = sqliteManager.insertRowsInTable(self.parametersForInsertsInTable, featuresToInsert)
                     totalRows += insertedRows
                 
-                print("[SYNC] {} | BDUni batch: {} updated, {} new, {} destroyed, total: {}".format(
-                    self.layerName, len(cleabsToDelete), processedInBatch - len(cleabsToDelete),
-                    deletedInBatch, totalRows))
-                
-               
                 response['features'] = None
                 
             self.__setOffset(response['offset'])
@@ -336,10 +353,8 @@ class WfsGet(object):
         end = time.time()
         timeResult = end - start
         
-        print("[DONE] {} | {} features | {} requests | {:.1f}s".format(
-            self.layerName, totalRows, requestCount, timeResult))
-        self.__logger.info("{}: {} features in {:.1f}s ({} requests)".format(
-            self.layerName, totalRows, timeResult, requestCount))
+        self.__logger.info("WFS operation completed in %.1f seconds (%s requests).",
+                           timeResult, requestCount)
         
         if timeResult > 60:
             if message == '':
@@ -361,6 +376,25 @@ class WfsGet(object):
         :type features: list
         :return: la liste des objets intersectant la géométrie réelle de la zone de travail
         """
+        if self.workAreaWkt:
+            filter_geometry = QgsGeometry.fromWkt(self.workAreaWkt)
+            intersecting_features = []
+            for feature in features:
+                if self.task is not None and self.task.isCanceled():
+                    raise RuntimeError("Layer download was cancelled.")
+                geometry_wkt = feature.get(self.geometryName)
+                if not geometry_wkt:
+                    continue
+                try:
+                    geometry = QgsGeometry.fromWkt(geometry_wkt)
+                    if geometry and geometry.intersects(filter_geometry):
+                        intersecting_features.append(feature)
+                except Exception as e:
+                    self.__logger.warning(
+                        "Unable to test feature geometry against work area (exception type=%s).",
+                        type(e).__name__)
+            return intersecting_features
+
         # Si pas de contexte, on ne peut pas filtrer
         if self.context is None:
             return features
@@ -382,7 +416,9 @@ class WfsGet(object):
             numrec = self.__getMaxNumrecFromDatabase()
             return numrec
         except Exception as e:
-            self.__logger.warning("getMaxNumrec database-level failed, falling back to table-level: {}".format(str(e)))
+            self.__logger.warning(
+                "Database-level max-numrec request failed (exception type=%s); trying table-level.",
+                type(e).__name__)
 
         # 2) Fallback : endpoint par table (peut être lent sur vues métier)
         return self.__getMaxNumrecFromTable()
@@ -420,10 +456,8 @@ class WfsGet(object):
         if response.status_code in (200, 201):
             return response.json()
         else:
-            message = "code : {} raison : {} response_text: {}".format(response.status_code, response.reason, response.text)
-            print("[ERROR] getMaxNumrec failed: {}".format(message))
-            self.__logger.error("getMaxNumrec failed: {}".format(message))
-            raise Exception("WfsGet.getMaxNumrec -> {}".format(message))
+            self.__logger.error("getMaxNumrec failed (HTTP status %s).", response.status_code)
+            raise Exception("WfsGet.getMaxNumrec failed (HTTP status {}).".format(response.status_code))
 
     def __setService(self) -> None:
         """Complète le dictionnaire des paramètres en vue d'une requête GET par l'item 'service'."""
@@ -509,7 +543,10 @@ class WfsGet(object):
 
     def __setBBox(self) -> None:
         """Complète le dictionnaire des paramètres en vue d'une requête GET par l'item 'bbox'."""
-        self.parametersGcmsGet['bbox'] = self.bbox.boxToStringWithSrid(self.sridProject, self.sridLayer)
+        if self.bboxString is not None:
+            self.parametersGcmsGet['bbox'] = self.bboxString
+        else:
+            self.parametersGcmsGet['bbox'] = self.bbox.boxToStringWithSrid(self.sridProject, self.sridLayer)
 
     def __setOffset(self, offset) -> None:
         """
@@ -528,4 +565,3 @@ class WfsGet(object):
         :type maxFeatures: int
         """
         self.parametersGcmsGet['maxFeatures'] = maxFeatures
-

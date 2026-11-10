@@ -47,7 +47,6 @@ class ToolsReport(object):
         liste complète des champs depuis la base SQLite.
         """
         uri = self.__context.getUriDatabaseSqlite()
-        self.__logger.debug(uri.uri())
         maplayers = self.__context.getAllMapLayers()
         root = QgsProject.instance().layerTreeRoot()
         for table in PluginHelper.reportSketchLayersName:

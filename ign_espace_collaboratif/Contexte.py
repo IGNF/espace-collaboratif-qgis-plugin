@@ -16,7 +16,7 @@ from qgis.PyQt.QtGui import QImage
 from qgis.PyQt.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QTextEdit, QDialogButtonBox
 from qgis.core import QgsCoordinateReferenceSystem, QgsFeatureRequest, QgsCoordinateTransform, QgsGeometry,\
     QgsVectorLayer, QgsRasterLayer, QgsProject, QgsWkbTypes, QgsLayerTreeGroup, QgsDataSourceUri,\
-    QgsLayerTreeLayer, Qgis, QgsEditorWidgetSetup, QgsBlockingNetworkRequest
+    QgsLayerTreeLayer, Qgis, QgsEditorWidgetSetup, QgsBlockingNetworkRequest, QgsApplication, QgsTask
 from qgis.PyQt.QtNetwork import QNetworkRequest
 from qgis.PyQt.QtCore import QUrl
 from .Import_WMTS import importWMTS
@@ -132,6 +132,9 @@ class Contexte(object):
         # sinon il doit être rempli avec {"http": "http://proxy.ign.fr:3128", "https": "https://proxy.ign.fr:3128"}
         # {"http": self.proxyHttp, "https": self.proxyHttps}
         self.__proxies = None
+        self.__proxyEnvironmentBefore = {}
+        self.__proxyEnvironmentApplied = {}
+        self.__backgroundTasks = set()
 
         try:
             # retrouve les formats de fichiers joints acceptés à partir du fichier formats.txt.
@@ -144,6 +147,21 @@ class Contexte(object):
             self.logger.error("init contexte:" + format(e))
             raise
 
+    def registerBackgroundTask(self, task) -> None:
+        """Retain a plugin task and remove it from the registry when it finishes."""
+        self.__backgroundTasks.add(task)
+        task.taskCompleted.connect(lambda task=task: self.__backgroundTasks.discard(task))
+        task.taskTerminated.connect(lambda task=task: self.__backgroundTasks.discard(task))
+        QgsApplication.taskManager().addTask(task)
+
+    def cancelBackgroundTasks(self) -> None:
+        """Cancel tasks started by this plugin before its context is released."""
+        for task in tuple(self.__backgroundTasks):
+            task.cancel()
+
+    def hasActiveBackgroundTasks(self) -> bool:
+        return any(task.isActive() for task in self.__backgroundTasks)
+
     def getProxies(self) -> {}:
         """
         Retourne le contenu du dictionnaire des proxys
@@ -152,20 +170,43 @@ class Contexte(object):
 
     def __setProxies(self) -> None:
         """
-        Fixe le proxies si le xml est rempli.
-        Supprime et recrée les variables d'environnement
+        Applique le proxy du projet aux requêtes QGIS et mémorise l'environnement
+        afin de pouvoir le restaurer au déchargement du plugin.
         """
         xmlproxy = PluginHelper.load_proxy(self.projectDir).text
-        if xmlproxy is not None and xmlproxy != '':
-            proxy = str(xmlproxy).strip()
-            if proxy.startswith("http://") or proxy.startswith("https://"):
-                self.__proxies = {'http': proxy, 'https': xmlproxy}
-            for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
-                os.environ.pop(var, None)  # Ne lève pas d'erreur si elle n'existe pas
-            os.environ['http_proxy'] = proxy
-            os.environ['HTTP_PROXY'] = proxy
-            os.environ['https_proxy'] = proxy
-            os.environ['HTTPS_PROXY'] = proxy
+        if xmlproxy is None or not str(xmlproxy).strip():
+            return
+
+        proxy = str(xmlproxy).strip()
+        if not proxy.startswith(("http://", "https://")):
+            self.logger.warning("Ignoring invalid project proxy configuration.")
+            return
+
+        self.__proxies = {'http': proxy, 'https': proxy}
+        proxy_variables = ("HTTP_PROXY", "HTTPS_PROXY")
+        if os.name != "nt":
+            proxy_variables += ("http_proxy", "https_proxy")
+        self.__proxyEnvironmentBefore = {
+            variable: os.environ.get(variable) for variable in proxy_variables
+        }
+        self.__proxyEnvironmentApplied = {
+            variable: proxy for variable in proxy_variables
+        }
+        os.environ.update(self.__proxyEnvironmentApplied)
+
+    def restoreProxyEnvironment(self) -> None:
+        """Restore proxy variables still carrying the value applied by this context."""
+        for variable, applied_value in self.__proxyEnvironmentApplied.items():
+            if os.environ.get(variable) != applied_value:
+                continue
+            previous_value = self.__proxyEnvironmentBefore[variable]
+            if previous_value is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = previous_value
+
+        self.__proxyEnvironmentBefore.clear()
+        self.__proxyEnvironmentApplied.clear()
 
     def getCommunities(self) -> []:
         """
@@ -539,7 +580,6 @@ class Contexte(object):
 
         # Création de la source de données pour la couche dans la carte liée à la table SQLite
         uri = self.getUriDatabaseSqlite()
-        self.logger.debug(uri.uri())
         uri.setDataSource('', layer.name(), layer.geometryName)
         uri.setSrid(str(cst.EPSGCRS4326))
         geomDim = ""
@@ -558,6 +598,54 @@ class Contexte(object):
         # vlayer = QgsVectorLayer(uri.uri(), layer.name, 'spatialite')
         vlayer.setCrs(QgsCoordinateReferenceSystem.fromEpsgId(cst.EPSGCRS4326))
         return vlayer, bColumnDetruitExist
+
+    def __getWorkAreaWkt(self, targetSrid):
+        workAreaName = PluginHelper.load_XmlTag(
+            self.projectDir, PluginHelper.xml_Zone_extraction, PluginHelper.xml_Map).text
+        layerFilter = self.getLayerByName(workAreaName) if workAreaName else None
+        if layerFilter is None or layerFilter.featureCount() == 0:
+            return None
+
+        geometries = [feature.geometry() for feature in layerFilter.getFeatures()]
+        filterGeometry = QgsGeometry.unaryUnion(geometries)
+        targetCrs = QgsCoordinateReferenceSystem.fromEpsgId(targetSrid)
+        if layerFilter.crs() != targetCrs:
+            try:
+                transformer = QgsCoordinateTransform(
+                    layerFilter.crs(), targetCrs, self.QgsProject.instance())
+                filterGeometry.transform(transformer)
+            except Exception as e:
+                self.logger.warning(
+                    "Unable to transform work-area geometry (exception type=%s); skipping exact filtering.",
+                    type(e).__name__)
+                return None
+        return filterGeometry.asWkt()
+
+    def __getWfsDownloadParameters(self, layer, bbox, columnDetruitExists):
+        headers = {'Authorization': '{} {}'.format(self.getTokenType(), self.getTokenAccess())}
+        bboxString = None
+        if bbox is not None:
+            bboxString = bbox.boxToStringWithSrid(cst.EPSGCRS4326, layer.srid)
+        return {
+            'databasename': layer.databasename,
+            'layerName': layer.name(),
+            'sridLayer': layer.srid,
+            'isBduni': layer.isBduni,
+            'is3D': layer.is3d,
+            'geometryName': layer.geometryName,
+            'sridProject': cst.EPSGCRS4326,
+            'bboxString': bboxString,
+            'workAreaWkt': self.__getWorkAreaWkt(layer.srid) if bbox is not None else None,
+            'detruit': columnDetruitExists,
+            'numrec': "0",
+            'urlHostEspaceCo': self.urlHostEspaceCo,
+            'headers': headers,
+            'proxies': self.__proxies,
+            'databaseid': layer.databaseid,
+            'tableid': layer.tableid,
+            'databasePath': self.dbPath,
+            'transformContext': self.QgsProject.instance().transformContext(),
+        }
 
     def addGuichetLayersToMap(self, guichet_layers, bbox, nameGroup) -> None:
         """
@@ -581,11 +669,29 @@ class Contexte(object):
         :type nameGroup: str
         """
         progress = DynamicProgressBar(len(guichet_layers) + 1, "{} : initialisation".format(cst.LOADINGTEXTPROGRESS))
+        preparedWfsLayers = []
         try:
             endMessage = ''
             if len(guichet_layers) == 0:
-                endMessage = 'Pas de couches sélectionnées, fin du chargement.\n'
-                return 
+                progress.close()
+                return
+
+            def show_import_summary(message):
+                progress.close()
+                self.mapCan.refresh()
+                dlg = QDialog(self.iface.mainWindow())
+                dlg.setWindowTitle(cst.IGNESPACECO)
+                dlg.setMinimumWidth(450)
+                layout = QVBoxLayout(dlg)
+                text_edit = QTextEdit()
+                text_edit.setReadOnly(True)
+                text_edit.setPlainText(message)
+                text_edit.setMaximumHeight(400)
+                layout.addWidget(text_edit)
+                btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+                btn_box.accepted.connect(dlg.accept)
+                layout.addWidget(btn_box)
+                dlg.exec()
 
             # Quelles sont les cartes chargées dans le projet QGIS courant
             maplayers = self.getAllMapLayers()
@@ -617,6 +723,7 @@ class Contexte(object):
             # Destruction de toutes les couches existantes si ce n'est pas fait manuellement par l'utilisateur
             # sauf celui-ci a cliqué sur Non à la demande de destruction dans ce cas la fonction retourne False
             if not self.removeLayers(guichet_layers, maplayers):
+                progress.close()
                 return
 
             progress.setValue(1)
@@ -631,10 +738,20 @@ class Contexte(object):
                 if layer.type == cst.FEATURE_TYPE:
                     sourceLayer = self.importWFS(layer)
                     if not sourceLayer[0].isValid():
+                        SQLiteManager.deleteTable(layer.name())
                         endMessage += "Layer {} failed to load !\n".format(layer.name())
                         continue
-                    endMessage += self.getAndFormatLayer(layer, sourceLayer[0], nodeGroup, bbox, sourceLayer[1])
-                    endMessage += "\n"
+                    try:
+                        downloadParameters = self.__getWfsDownloadParameters(
+                            layer, bbox, sourceLayer[1])
+                    except Exception:
+                        SQLiteManager.deleteTable(layer.name())
+                        raise
+                    preparedWfsLayers.append((
+                        layer,
+                        sourceLayer[0],
+                        sourceLayer[1],
+                        downloadParameters))
 
                 if layer.type == cst.GEOSERVICE:
                     '''
@@ -643,7 +760,6 @@ class Contexte(object):
                     if layer.geoservice['type'] == cst.WMTS:
                         importWmts = importWMTS(self, layer)
                         titleLayer_uri = importWmts.getWtmsUrlParams(layer.geoservice['layers'])
-                        print("titleLayer_uri : {}".format(titleLayer_uri))
                         if 'Exception' in titleLayer_uri[0]:
                             endMessage += "{0} : {1}\n\n".format(layer.name(), titleLayer_uri[1])
                             continue
@@ -666,7 +782,6 @@ class Contexte(object):
                     if layer.geoservice['type'] == cst.WMS:
                         importWmsr = ImportWMSR(layer)
                         titleLayer_uri = importWmsr.getWmsrUrlParams()
-                        print("titleLayer_uri : {}".format(titleLayer_uri))
                         rlayer = QgsRasterLayer(titleLayer_uri[1], titleLayer_uri[0], 'wms')
                         if not rlayer.isValid():
                             endMessage += "Layer {} failed to load !".format(rlayer.name())
@@ -686,7 +801,6 @@ class Contexte(object):
                     if layer.geoservice.get('type', '').upper() == 'WFS' or layer.geoservice.get('type', '') == cst.WFS:
                         importWfs = ImportWFS(layer)
                         titleLayer_uri = importWfs.getWfsUri()
-                        print("titleLayer_uri : {}".format(titleLayer_uri))
                         vlayer = QgsVectorLayer(titleLayer_uri[1], titleLayer_uri[0], 'WFS')
                         if not vlayer.isValid():
                             endMessage += "Layer {} failed to load !".format(vlayer.name())
@@ -698,23 +812,102 @@ class Contexte(object):
                         self.logger.debug("Layer {} added to map".format(vlayer.name()))
                         message = "Couche {0} ajoutée à la carte.\n\n".format(vlayer.name())
                         endMessage += message
-            progress.close()
+            if preparedWfsLayers:
+                progress.setMaximum(100)
+                progress.updateMessage("Téléchargement des couches WFS sélectionnées")
+                workerLayers = [(layer, parameters) for layer, _source, _detruit, parameters
+                                in preparedWfsLayers]
 
-            # Rafraichissement de la carte
-            self.mapCan.refresh()
-            dlg = QDialog(self.iface.mainWindow())
-            dlg.setWindowTitle(cst.IGNESPACECO)
-            dlg.setMinimumWidth(450)
-            layout = QVBoxLayout(dlg)
-            text_edit = QTextEdit()
-            text_edit.setReadOnly(True)
-            text_edit.setPlainText(endMessage)
-            text_edit.setMaximumHeight(400)
-            layout.addWidget(text_edit)
-            btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-            btn_box.accepted.connect(dlg.accept)
-            layout.addWidget(btn_box)
-            dlg.exec()
+                def download_wfs_layers(task):
+                    results = {}
+                    failures = {}
+                    layer_count = len(workerLayers)
+                    for index, (layer, base_parameters) in enumerate(workerLayers):
+                        if task.isCanceled():
+                            raise RuntimeError("Layer download was cancelled.")
+                        parameters = dict(base_parameters)
+                        parameters['task'] = task
+                        parameters['progressBase'] = index * 100.0 / layer_count
+                        parameters['progressSpan'] = 100.0 / layer_count
+                        try:
+                            result = WfsGet(parameters).gcmsGet(True)
+                            results[index] = result
+                        except Exception as e:
+                            if task.isCanceled():
+                                raise
+                            failures[index] = type(e).__name__
+                        task.setProgress((index + 1) * 100.0 / layer_count)
+                    return results, failures
+
+                def wfs_download_finished(exception, result=None):
+                    nonlocal endMessage
+                    if exception or task.isCanceled() or result is None:
+                        for layer, _source_layer, _has_detruit, _parameters in preparedWfsLayers:
+                            try:
+                                SQLiteManager.deleteTable(layer.name())
+                            except Exception as cleanup_error:
+                                self.logger.error(
+                                    "Unable to clean failed WFS layer table (exception type=%s).",
+                                    type(cleanup_error).__name__)
+                        progress.close()
+                        if exception and not task.isCanceled():
+                            self.logger.error(
+                                "WFS download task failed (exception type=%s).", type(exception).__name__)
+                            self.iface.messageBar().pushMessage(
+                                "Erreur",
+                                "Le téléchargement des couches WFS a échoué.",
+                                level=Qgis.MessageLevel.Critical,
+                                duration=8)
+                        return
+
+                    download_results, failures = result
+                    for index, (layer, source_layer, has_detruit, _parameters) in enumerate(
+                            preparedWfsLayers):
+                        if index in failures:
+                            try:
+                                SQLiteManager.deleteTable(layer.name())
+                            except Exception as cleanup_error:
+                                self.logger.error(
+                                    "Unable to clean failed WFS layer table (exception type=%s).",
+                                    type(cleanup_error).__name__)
+                            self.logger.warning(
+                                "Unable to download WFS layer '%s' (exception type=%s).",
+                                layer.name(), failures[index])
+                            endMessage += "Échec du téléchargement de la couche {}.\n".format(layer.name())
+                            continue
+                        try:
+                            endMessage += self.getAndFormatLayer(
+                                layer, source_layer, nodeGroup, bbox, has_detruit,
+                                downloadResult=download_results[index])
+                            endMessage += "\n"
+                        except Exception as e:
+                            try:
+                                SQLiteManager.deleteTable(layer.name())
+                            except Exception as cleanup_error:
+                                self.logger.error(
+                                    "Unable to clean failed WFS layer table (exception type=%s).",
+                                    type(cleanup_error).__name__)
+                            self.logger.error(
+                                "Unable to add WFS layer (exception type=%s).", type(e).__name__)
+                            endMessage += "Échec de l'ajout de la couche {}.\n".format(layer.name())
+                    if failures:
+                        self.iface.messageBar().pushMessage(
+                            "Attention",
+                            "Certaines couches WFS n'ont pas pu être téléchargées.",
+                            level=Qgis.MessageLevel.Warning,
+                            duration=8)
+                    show_import_summary(endMessage)
+
+                task = QgsTask.fromFunction(
+                    "Téléchargement des couches WFS",
+                    download_wfs_layers,
+                    on_finished=wfs_download_finished)
+                task.progressChanged.connect(progress.setTaskProgress)
+                self.registerBackgroundTask(task)
+                PluginHelper.setCursor()
+                return
+
+            show_import_summary(endMessage)
 
         except Exception as e:
             if progress is not None:
@@ -725,15 +918,13 @@ class Contexte(object):
                 message = "Attention la table est peut-être vide de données " \
                           "ou n'existe pas. Veuillez contacter le gestionnaire de votre groupe. {}".format(str(e))
             
-            self.logger.error("Final error message: {}".format(message))
-            self.logger.error("=== End Exception Details ===")
+            self.logger.error("Geoservice import failed (exception type=%s).", type(e).__name__)
             
             self.iface.messageBar(). \
                 pushMessage("Remarque",
                             str(e),
                             message,
                             level=Qgis.MessageLevel.Warning, duration=3)
-            print(str(e))
 
     def hideColumn(self, layer, columnName) -> None:
         """
@@ -926,9 +1117,10 @@ class Contexte(object):
             self.QgsProject.instance().removeMapLayers(layerIds)
         return True
 
-    def getAndFormatLayer(self, layer, newVectorLayer, nodeGroup, bbox, bColumnDetruitExist) -> str:
+    def getAndFormatLayer(
+            self, layer, newVectorLayer, nodeGroup, bbox, bColumnDetruitExist, downloadResult=None) -> str:
         """
-        - Lance une requête GET vers le serveur de l'espace collaboratif pour récupérer les données de la couche.
+        - Utilise les données WFS téléchargées (ou lance une requête pour les appels synchrones historiques).
         - Stocke dans la table des tables de la base SQLite les données nécessaires à l'envoi de mises à jour
         vers le serveur.
         - Modification du formulaire d'attributs de la couche.
@@ -972,8 +1164,11 @@ class Contexte(object):
                       'proxies': self.__proxies, 'databaseid': layer.databaseid, 'tableid': layer.tableid,
                       'context': self
                       }
-        wfsGet = WfsGet(parameters)
-        maxNumrecMessage = wfsGet.gcmsGet(True)
+        if downloadResult is None:
+            wfsGet = WfsGet(parameters)
+            maxNumrecMessage = wfsGet.gcmsGet(True)
+        else:
+            maxNumrecMessage = downloadResult
 
         # Colonne 'standard' en base (1 = non-BDUni, 0 = BDUni)
         valStandard = 0 if layer.isBduni else 1

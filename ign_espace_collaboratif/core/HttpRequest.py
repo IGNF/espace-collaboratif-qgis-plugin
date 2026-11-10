@@ -79,7 +79,6 @@ class HttpRequest(object):
             uri.setQuery(query)
 
         urlString = uri.toString()
-        print(urlString)
 
         request = QNetworkRequest(uri)
         for key, value in (self.__headers or {}).items():
@@ -160,18 +159,6 @@ class HttpRequest(object):
         :type params: dict
         """
         try:
-            # Print the actual request being sent to the server
-            print("\n" + "="*80)
-            print("[HTTP REQUEST] Sending GET request to server")
-            print("[HTTP REQUEST] URL: {}".format(url))
-            print("[HTTP REQUEST] Parameters:")
-            if params:
-                for key, value in params.items():
-                    print("  - {}: {}".format(key, value))
-            else:
-                print("  - No parameters")
-            print("="*80 + "\n")
-
             qurl = HttpRequest._normalized_url(url)
             if params:
                 query = QUrlQuery()
@@ -213,7 +200,7 @@ class HttpRequest(object):
         except Exception as e:
             error_str = str(e)
             error_type = str(type(e).__name__)
-            HttpRequest.logger.error("Request error: {}".format(error_str))
+            HttpRequest.logger.error("Request failed (%s).", error_type)
             is_proxy_error = 'ProxyError' in error_str or 'RemoteDisconnected' in error_str or \
                            'proxy' in error_str.lower() or 'Max retries exceeded' in error_str
             return {
@@ -292,8 +279,7 @@ class HttpRequest(object):
         :return: les données retournées par le serveur
         """
         try:
-            HttpRequest.logger.debug("=== makeHttpRequest DEBUG START ===")
-            HttpRequest.logger.debug("LaunchedBy: {} | URL: {}".format(launchBy, url))
+            HttpRequest.logger.debug("Starting HTTP request.")
 
             qurl = HttpRequest._normalized_url(url)
             if params and data is None and files is None:
@@ -368,18 +354,16 @@ class HttpRequest(object):
             response = Response(status_code=status, content=content,
                                 reason=reason, url=qurl.toString())
 
-            HttpRequest.logger.debug("Response status: {} | reason: {}".format(status, reason))
-            HttpRequest.logger.debug("Response text (first 500): {}".format(response.text[:500]))
+            HttpRequest.logger.debug("HTTP response received (status=%s).", status)
             
             if status not in (200, 201, 206):
                 message = "{}:makeHttpRequest [{}]".format(launchBy, response.text)
-                print("ERROR: {}".format(message))
-                HttpRequest.logger.error(message)
+                HttpRequest.logger.error("HTTP request failed (status=%s).", status)
                 raise Exception(message)
 
             return response
 
         except Exception as e:
-            HttpRequest.logger.error("Exception in makeHttpRequest: {}".format(format(e)))
-            HttpRequest.logger.error("Request details - URL: {}, LaunchBy: {}".format(url, launchBy))
+            HttpRequest.logger.error("HTTP request raised an exception (type=%s).",
+                                     type(e).__name__)
             raise Exception(format(e))

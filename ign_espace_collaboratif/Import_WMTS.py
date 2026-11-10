@@ -88,7 +88,7 @@ class importWMTS:
         except TypeError as e:
             print("OWSLib mixing str and unicode args", str(e))
         except ServiceException as e:
-            print("WMTS - Bad operation: " + self.uri, str(e))
+            print("WMTS - Bad operation:", str(e))
         except Exception as e:
             print(str(e))
 
@@ -116,7 +116,6 @@ class importWMTS:
     def getTileUrl(self):
         wmts_lyr_url = self.wmts.getOperationByName("GetTile").methods
         wmts_lyr_url = wmts_lyr_url[0].get("url")
-        print("Available url : {}".format(wmts_lyr_url[:len(wmts_lyr_url) - 1]))
         return wmts_lyr_url[:len(wmts_lyr_url) - 1]
 
     # Style definition
