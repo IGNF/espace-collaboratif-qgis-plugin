@@ -1,18 +1,49 @@
-name: Publish QGIS Plugin
+name: CI and QGIS Plugin Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   release:
     types:
       - published
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  package-and-publish:
+  quality:
+    name: Static checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Lint GitHub Actions workflows
+        uses: raven-actions/actionlint@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: python -m pip install ruff==0.17.6
+
+      - name: Check Python syntax and critical errors
+        run: ruff check --target-version py39 --select E9,F63,F7,F82 ign_espace_collaboratif
+
+  acceptance-package:
+    name: Build acceptance-test artifact
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+      github.event_name == 'release'
+    needs: quality
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -21,39 +52,103 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
+
+      - name: Install QGIS Plugin CI
+        run: python -m pip install qgis-plugin-ci==2.11.1
 
       - name: Extract version from tag
-        run: |
-          # Works for both push.tag and release events
-          TAG="${{ github.ref_name }}"
-          VERSION="${TAG#v}"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Extracted version: $VERSION"
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Update metadata.txt version
-        run: |
-          sed -i "s/^version=.*/version=$VERSION/" ign_espace_collaboratif/metadata.txt
-          echo "Updated metadata.txt version to $VERSION"
-
-      - name: Install qgis-plugin-ci
-        run: pip install qgis-plugin-ci
-
-      - name: Create GitHub Release
-        run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "Release ${{ github.ref_name }}" \
-            --notes "Release ${{ github.ref_name }}" \
-            --repo "${{ github.repository }}"
+      - name: Package plugin
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: qgis-plugin-ci package "$VERSION" --disable-submodule-update
 
-      - name: Package and release plugin
+      - name: Validate installable package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python - "$VERSION" <<'PY'
+          import configparser
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          version = sys.argv[1]
+          root = "ign_espace_collaboratif"
+          archive_path = Path(f"{root}.{version}.zip")
+
+          if not archive_path.is_file():
+              raise SystemExit(f"Expected package was not created: {archive_path}")
+
+          with zipfile.ZipFile(archive_path) as archive:
+              corrupt_file = archive.testzip()
+              if corrupt_file:
+                  raise SystemExit(f"Corrupt file in package: {corrupt_file}")
+
+              names = archive.namelist()
+              roots = {name.split("/", 1)[0] for name in names if "/" in name}
+              if roots != {root}:
+                  raise SystemExit(f"Unexpected package root directories: {roots}")
+
+              required_files = {
+                  f"{root}/__init__.py",
+                  f"{root}/metadata.txt",
+              }
+              missing_files = required_files.difference(names)
+              if missing_files:
+                  raise SystemExit(f"Package is missing required files: {missing_files}")
+
+              metadata = configparser.ConfigParser()
+              metadata.read_string(archive.read(f"{root}/metadata.txt").decode("utf-8"))
+              if metadata["general"]["version"] != version:
+                  raise SystemExit("Packaged metadata version does not match the tag")
+
+          print(f"Validated {archive_path}")
+          PY
+
+      - name: Upload acceptance-test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-${{ github.ref_name }}
+          path: ign_espace_collaboratif.${{ steps.version.outputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish stable release
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs:
+      - quality
+      - acceptance-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install QGIS Plugin CI
+        run: python -m pip install qgis-plugin-ci==2.11.1
+
+      - name: Extract version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Publish plugin to GitHub and the official QGIS repository
         run: |
           qgis-plugin-ci release "$VERSION" \
-            --release-tag "${{ github.ref_name }}" \
-            --github-token "${{ secrets.GITHUB_TOKEN }}" \
-            --osgeo-username "${{ secrets.OSGEO_USER }}" \
-            --osgeo-password "${{ secrets.OSGEO_PASSWORD }}" \
+            --release-tag "$GITHUB_REF_NAME" \
+            --github-token "$GITHUB_TOKEN" \
+            --osgeo-token "$OSGEO_TOKEN" \
             --create-plugin-repo \
-            --allow-uncommitted-changes
+            --disable-submodule-update
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OSGEO_TOKEN: ${{ secrets.OSGEO_TOKEN }}
