@@ -84,6 +84,7 @@ La documentation de l'API collaborative est disponible ici :
 Les valeurs initiales sont restaurées à la désactivation si elles n'ont pas été modifiées par un autre composant.
 Les journaux ne doivent pas contenir d'URL complète, de paramètres de requête, de corps de réponse ou de jeton.
 
+
 | Endpoint | Méthode | Rôle | Format |
 |---|---|---|---|
 | `/gcms/wfs` | GET | Features guichet (WFS GetFeature) | JSON |
