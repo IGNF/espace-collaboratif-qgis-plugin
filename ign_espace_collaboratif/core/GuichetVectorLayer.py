@@ -331,13 +331,13 @@ class GuichetVectorLayer(QgsVectorLayer):
         :type strokeWidth: str
 
         :param strokeOpacity: opacité de la couleur de la ligne
-        :type strokeOpacity: float
+        :type strokeOpacity: float or str
 
         :return: la symbologie appliquée à une ligne
         """
         lineSymbol = self.__setLineStyle(strokeDashstyle, strokeColor, strokeWidth)
         symbol = QgsLineSymbol().createSimple(lineSymbol)
-        symbol.setOpacity(strokeOpacity)
+        symbol.setOpacity(float(strokeOpacity))
         return symbol
 
     def __setSymbolPolygon(self, fillColor, strokeColor, strokeDashstyle, strokeWidth, fillOpacity) -> QgsFillSymbol:
@@ -356,14 +356,14 @@ class GuichetVectorLayer(QgsVectorLayer):
         :param strokeWidth: taille de trait entourant le polygone
         :type strokeWidth: str
 
-        :param fillOpacity: taille de trait entourant le polygone
-        :type fillOpacity: float
+        :param fillOpacity: opacité de la couleur de remplissage
+        :type fillOpacity: float or str
 
         :return: le style d'un polygone en fonction de la variable 'strokeDashStyle' donnée en entrée
         """
         polygonSymbol = self.__setPolygonStyle(fillColor, strokeColor, strokeDashstyle, strokeWidth)
         symbol = QgsFillSymbol().createSimple(polygonSymbol)
-        symbol.setOpacity(fillOpacity)
+        symbol.setOpacity(float(fillOpacity))
         return symbol
 
     def __setSimpleLineSymbolLayer(self):
