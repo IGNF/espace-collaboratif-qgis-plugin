@@ -94,36 +94,6 @@ class WfsGet(object):
         self.__setMaxFeatures(maxFeatures)
         self.__setVersion('1.0.0')
 
-    def __makeRequestDeletedObjects(self) -> None:
-        """
-        Retrouver les objets détruits d'une table BDUni pour supprimer les enregistrements dans la base SQLite
-        du projet utilisateur.
-        """
-        self.__initParametersGcmsGet(True)
-        while True:
-            response = HttpRequest.nextRequest(self.url, headers=self.headers, proxies=self.proxies,
-                                               params=self.parametersGcmsGet)
-            if response['status'] == 'error':
-                break
-
-            if len(response['features']) == 0 and response['stop']:
-                break
-            # Synchronisation (maj) de toutes les couches
-            # ou un update après un post (enregistrement des couches actives)
-            else:
-                for feature in response['features']:
-                    cleabs = SQLiteManager.selectColumnFromTableWithCondition("cleabs", self.layerName,
-                                                                              "cleabs", feature['cleabs'])
-                    if cleabs is None:
-                        continue
-                    else:
-                        # si la cleabs est trouvée dans la base SQLite du client alors il faut supprimer
-                        # l'enregistrement
-                        SQLiteManager.deleteRowsInTableBDUni(self.layerName, [cleabs[0]])
-            self.__setOffset(response['offset'])
-            if response['stop']:
-                break
-
     def gcmsGet(self, bExtraction=False, maxNumrec=None) -> ():
         """
         Envoie une requête GET et met à jour les tables SQLite du projet en cours.

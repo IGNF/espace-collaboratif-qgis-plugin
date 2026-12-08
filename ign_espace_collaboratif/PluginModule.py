@@ -50,6 +50,9 @@ class EspaceCollaboratifPlugin:
         self.helpMenu = None
         self.__context = None
         self.__dlgConfigure = None
+        self.__project = QgsProject.instance()
+        self.__projectSignalsConnected = False
+        self.__connectedLayerIds = set()
         self.__pluginLogger = PluginLogger("EspaceCollaboratifPlugin")
         self.__logger = self.__pluginLogger.getPluginLogger()
         # Save reference to the QGIS interface
@@ -66,15 +69,6 @@ class EspaceCollaboratifPlugin:
         self.toolbar = None
         self.actions = []
         self.menu = self.__translate(u'&IGN_Espace_Collaboratif')
-        self.toolbar = self.iface.addToolBar(u'EspaceCollaboratifPlugin')
-        self.toolbar.setObjectName(u'EspaceCollaboratifPlugin')
-
-        # En fin de chargement du projet ou à l'ajout d'une couche, il y a connexion de signaux
-        # - quand le nom de la couche est changé
-        # - quand des mises à jour ont été effectuées sur la couche
-        self.iface.projectRead.connect(self.__connectProjectRead)
-        QgsProject.instance().layerWasAdded.connect(self._connectLayerWasAdded)
-        QgsProject.instance().layerRemoved.connect(self._connectLayerRemoved)
 
     def _connectLayerRemoved(self, layerId) -> None:
         """
@@ -615,8 +609,8 @@ class EspaceCollaboratifPlugin:
         if self.toolbar is not None:
             return
 
-        self.toolbar = self.iface.addToolBar(u'RipartPlugin')
-        self.toolbar.setObjectName(u'RipartPlugin')
+        self.toolbar = self.iface.addToolBar(u'EspaceCollaboratifPlugin')
+        self.toolbar.setObjectName(u'EspaceCollaboratifPlugin')
 
         icon_path = str(resources_path('connect.png'))
         self.__addAction(
@@ -657,14 +651,6 @@ class EspaceCollaboratifPlugin:
             callback=self.__createReport,
             status_tip=self.__translate(u'Créer un nouveau signalement'),
             parent=self.iface.mainWindow())
-
-        # icon_path = str(resources_path('disk.png'))
-        # self.__addAction(
-        #     icon_path,
-        #     text=self.__translate(u"Test extraction/écriture geopackage"),
-        #     callback=self.__testProcessAndWriteToGpkg,
-        #     status_tip=self.__translate(u"Test extraction/écriture geopackage"),
-        #     parent=self.iface.mainWindow())
 
         icon_path = str(resources_path('cleaning.png'))
         self.__addAction(
@@ -712,14 +698,14 @@ class EspaceCollaboratifPlugin:
         self.help.triggered.connect(self.__showHelp)
         self.log.triggered.connect(self.__showLog)
 
-        self.statButton = QToolButton()
+        self.statButton = QToolButton(self.toolbar)
         self.statButton.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.statButton.setText(self.__translate(u'Statistiques'))
         self.statButton.setStatusTip(self.__translate(u'Afficher les statistiques de la base de la couche active'))
         self.statButton.clicked.connect(self.__showStatistics)
         self.toolbar.addWidget(self.statButton)
 
-        self.helpMenu = QMenu("Aide")
+        self.helpMenu = QMenu("Aide", self.toolbar)
         self.helpMenu.addAction(self.config)
         self.helpMenu.addAction(self.help)
         self.helpMenu.addAction(self.log)
@@ -739,12 +725,6 @@ class EspaceCollaboratifPlugin:
         if self.__project.fileName():
             self.__connectProjectRead()
 
-    # def __testProcessAndWriteToGpkg(self):
-    #     if not self.__doConnexion(False):
-    #         return False
-    #     gpkg = GpkgProcess(self.__context)
-    #     gpkg.do()
-
     def __saveMoveReport(self) -> bool:
         if not self.__doConnexion(False):
             return False
@@ -756,44 +736,6 @@ class EspaceCollaboratifPlugin:
         # Mise à jour du signalement déplacé vers le serveur de l'espace collaboratif
         wfspatch = WfsPatch(self.__context, activeLayer)
         return wfspatch.gcmsPatch()
-
-    # def __test(self):
-    #     """
-    #     Comme son nom l'indique, fonction de test pour des fonctionnalités QGIS.
-    #     Désactivée pour l'instant.
-    #     """
-    #     layer = Contexte.getInstance(self, QgsProject).iface.activeLayer()
-    #     for field in layer.fields():
-    #         idx = layer.fields().indexOf(field.name())
-    #         setup = layer.editorWidgetSetup(idx)
-    #         widget_type = setup.type()
-    #         config = setup.config()
-    #         print(f"Champ : {field.name()}")
-    #         print(f"  Type de widget : {widget_type}")
-    #         print(f"  Configuration : {config}")
-            # Résultats :
-            # Champ : importance
-            #     Type de widget : ValueMap
-            #     Configuration : {'map': [{'': 'NULL'}, {'1': '1'}, {'2': '2'}, {'3': '3'}, {'4': '4'}, {'5': '5'},
-            #                       {'6': '6'}]}
-            #
-            # Champ : fictif
-            #     Type de widget : ValueMap
-            #     Configuration : {'map': {'': 'NULL', 'Non': '0', 'Oui': '1'}}
-
-        # fields = layer.fields()
-        # for field in fields:
-        #     name = field.name()
-        #     if name != 'importance':
-        #         continue
-        #     index = fields.indexOf(name)
-        #     ews = layer.editorWidgetSetup(index)
-        #     print("Type: {}".format(ews.type()))
-        #     # Résultat : Type: ValueMap
-        #     print("Config: {}".format(ews.config()))
-        #     # Résultat : Config: {'map': [{'': 'NULL'}, {'1': '1'}, {'2': '2'}, {'3': '3'}, {'4': '4'}, {'5': '5'},
-        #     {'6': '6'}]}
-        #     break
 
     def __runConnexion(self) -> None:
         """
@@ -1228,20 +1170,20 @@ class EspaceCollaboratifPlugin:
             self.toolbar = None
 
         self.toolButton2 = None
+        self.statButton = None
         self.helpMenu = None
         self.config = None
         self.help = None
         self.log = None
         self.about = None
 
-        if Contexte.instance is self.__context:
+        if self.__context is not None:
             self.__context.restoreProxyEnvironment()
-            Contexte.instance = None
-        elif self.__context is not None:
-            self.__context.restoreProxyEnvironment()
+            if Contexte.instance is self.__context:
+                Contexte.instance = None
         self.__context = None
 
-        log_path = self.__ripartLogger.getLogpath()
+        log_path = self.__pluginLogger.getLogpath()
         if log_path:
             for logger in logging.Logger.manager.loggerDict.values():
                 if not isinstance(logger, logging.Logger):
