@@ -52,7 +52,25 @@ PluginModule          ← Point d'entrée, barre d'outils, signaux QGIS
 ```
 
 
-**Singleton de session** : `Contexte` est instancié une fois et transmis à tous les orchestrateurs. Il expose : `profil`, `client`, `dbPath`, `iface`, `project`.
+**Load du plugin** : `Contexte` est instancié une fois et transmis à tous les orchestrateurs (ce qui signifie qu'on nous demande de nous connecter dès le chargement du plugin via ZIP> comportement normal et non plus seulement lors de l'appui sur le bouton). Il expose : `profil`, `client`, `dbPath`, `iface`, `project`.
+
+La toolbar et ses actions sont créées dans `initGui()`. `unload()` déconnecte les signaux du projet et des couches,
+retire les éléments graphiques et libère le `Contexte` singleton appartenant à l’instance du plugin. Cette symétrie
+permet la désactivation puis la réactivation sans accumuler de connexions ni supprimer les fichiers de log.
+Si le projet définit un proxy, celui-ci est appliqué aux variables d'environnement nécessaires aux requêtes QGIS.
+Les valeurs antérieures sont restaurées à la désactivation, sauf si un autre composant les a modifiées depuis.
+
+### Tâches de téléchargement
+
+La récupération de la liste des couches, de leurs détails et des données WFS est exécutée avec
+`QgsTask.fromFunction`. La fonction de tâche reçoit toujours l'objet `task` afin de signaler la progression et de
+vérifier l'annulation. Le réseau utilise `QgsBlockingNetworkRequest`, thread-safe et compatible avec les proxys et
+l'authentification QGIS.
+
+Le worker WFS reçoit des valeurs préparées sur le thread principal (chemin SQLite, emprise et contexte de
+transformation CRS). Il ne lit pas `QgsProject`, ne manipule pas de couche ni de widget, et ouvre sa propre connexion
+SQLite. La création et la configuration des couches QGIS sont réalisées dans le callback de fin sur le thread
+principal. Les tâches du plugin sont annulées lors de `unload()`.
 
 ---
 
@@ -62,7 +80,9 @@ La documentation de l'API collaborative est disponible ici :
 <https://espacecollaboratif.ign.fr/gcms/api/doc/>
 
 **Authentification** : OAuth2/Keycloak (PKCE), gérée par ign_keycloak/KeycloakService.py et KeycloakAuthListener.py
-**Proxy** : lu depuis les paramètres QGIS (`QSettings`) et injecté dans `Client.__proxies`.
+**Proxy** : lu depuis la configuration du projet et appliqué aux variables d'environnement nécessaires aux requêtes.
+Les valeurs initiales sont restaurées à la désactivation si elles n'ont pas été modifiées par un autre composant.
+Les journaux ne doivent pas contenir d'URL complète, de paramètres de requête, de corps de réponse ou de jeton.
 
 
 | Endpoint | Méthode | Rôle | Format |

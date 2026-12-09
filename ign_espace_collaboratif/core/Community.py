@@ -128,7 +128,7 @@ class Community(object):
         """
         return self.__role in ('admin', 'administrator', 'manager')
 
-    def extractLayers(self, communityId, page, limit) -> []:
+    def extractLayers(self, communityId, page, limit, raise_on_error=False, task=None) -> []:
         """
         À partir d'un identifiant de groupe, extrait par une requête HTTP GET, les couches appartenant à ce groupe.
 
@@ -141,13 +141,18 @@ class Community(object):
         :param limit: nombre d'objets par page
         :type limit: int
 
+        :param raise_on_error: propager les erreurs réseau au lieu d'afficher une boîte de dialogue
+        :param task: tâche QGIS permettant de suivre et d'annuler la récupération
+
         :return: la liste des couches appartenant au groupe de l'utilisateur
         """
         self.__query.setPage(page)
         self.__query.setLimit(limit)
         self.__query.setHeaders(self.__tokenType, self.__tokenAccess)
         self.__query.setPartOfUrl("gcms/api/communities/{}/layers".format(communityId))
-        data = self.__query.multiple()
+        data = self.__query.multiple(raise_on_error=raise_on_error, task=task)
+        if task is not None and task.isCanceled():
+            raise RuntimeError("Layer retrieval was cancelled.")
         if len(data) == 0:
             return
         layers = self.__getLayers(data)
@@ -229,7 +234,7 @@ class Community(object):
                         layer.setName(data['name'])
                         layer.tablename = data['name']
             except Exception as e:
-                logger.warning("Failed to fetch name for layer (id=%s): %s", layer.tableid, e)
+                logger.warning("Failed to fetch layer name (exception type=%s).", type(e).__name__)
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
             list(executor.map(fetch_name, layers))
