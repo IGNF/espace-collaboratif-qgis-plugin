@@ -52,7 +52,7 @@ PluginModule          ← Point d'entrée, barre d'outils, signaux QGIS
 ```
 
 
-**Singleton de session** : `Contexte` est instancié une fois et transmis à tous les orchestrateurs. Il expose : `profil`, `client`, `dbPath`, `iface`, `project`.
+**Load du plugin** : `Contexte` est instancié une fois et transmis à tous les orchestrateurs (ce qui signifie qu'on nous demande de nous connecter dès le chargement du plugin via ZIP> comportement normal et non plus seulement lors de l'appui sur le bouton). Il expose : `profil`, `client`, `dbPath`, `iface`, `project`.
 
 La toolbar et ses actions sont créées dans `initGui()`. `unload()` déconnecte les signaux du projet et des couches,
 retire les éléments graphiques et libère le `Contexte` singleton appartenant à l’instance du plugin. Cette symétrie
