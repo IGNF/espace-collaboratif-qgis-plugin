@@ -8,6 +8,9 @@ et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
 ## [Unreleased]
 
+### Corrigé
+- Chargement de SpatiaLite par chemin absolu dans le bundle QGIS sous macOS lorsque le chargement par nom échoue (#270).
+
 ## [5.2.3] - 2026-11-25
 
 ### Corrigé

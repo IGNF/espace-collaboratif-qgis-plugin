@@ -2,8 +2,9 @@ import ntpath
 import json
 import os.path
 import sqlite3
+import sys
 from sqlite3 import OperationalError
-from qgis.core import QgsProject
+from qgis.core import QgsApplication, QgsProject
 from . import Constantes as cst
 from .Wkt import Wkt
 from ..PluginHelper import PluginHelper
@@ -57,9 +58,62 @@ class SQLiteManager(object):
         :return: la connexion sécurisée
         """
         connection = sqlite3.connect(SQLiteManager.getBaseSqlitePath())
-        connection.enable_load_extension(True)
-        connection.execute("SELECT load_extension('mod_spatialite')")
+        try:
+            connection.enable_load_extension(True)
+            SQLiteManager._loadSpatialite(connection)
+            connection.enable_load_extension(False)
+        except Exception:
+            connection.close()
+            raise
         return connection
+
+    @staticmethod
+    def _loadSpatialite(connection: sqlite3.Connection) -> None:
+        """
+        Charge l'extension SpatiaLite. Sous macOS, le « hardened runtime » de QGIS refuse
+        le chargement par nom relatif : on se rabat sur le chemin absolu de mod_spatialite
+        fourni dans le bundle de l'application QGIS en cours d'exécution.
+        """
+        try:
+            connection.load_extension("mod_spatialite")
+            return
+        except OperationalError as nameError:
+            if sys.platform != "darwin":
+                raise
+            lastError = nameError
+
+        for extensionPath in SQLiteManager._getMacosSpatialiteCandidates():
+            try:
+                connection.load_extension(extensionPath)
+                return
+            except OperationalError as error:
+                lastError = error
+        raise lastError
+
+    @staticmethod
+    def _getMacosSpatialiteCandidates() -> list:
+        """
+        Retourne les chemins existants de mod_spatialite dans le bundle .app de QGIS
+        en cours d'exécution (ex. /Applications/QGIS-LTR.app/Contents/Frameworks/mod_spatialite.so).
+        """
+        roots = [QgsApplication.prefixPath(), sys.executable]
+        bundles = []
+        for root in roots:
+            path = os.path.abspath(root) if root else ''
+            while path and os.path.dirname(path) != path:
+                if path.lower().endswith('.app'):
+                    if path not in bundles:
+                        bundles.append(path)
+                    break
+                path = os.path.dirname(path)
+
+        candidates = []
+        for bundle in bundles:
+            for name in ('mod_spatialite.so', 'mod_spatialite.dylib'):
+                candidate = os.path.join(bundle, 'Contents', 'Frameworks', name)
+                if os.path.isfile(candidate):
+                    candidates.append(candidate)
+        return candidates
 
     @staticmethod
     def selectReportByNumero(noSignalements) -> []:
