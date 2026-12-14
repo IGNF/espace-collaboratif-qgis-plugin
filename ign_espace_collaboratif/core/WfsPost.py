@@ -253,7 +253,6 @@ class WfsPost(object):
         """
         message = ''
         responseToDict = json.loads(response.text)
-        print("responseToDict : {}".format(responseToDict))
         if 'code' in responseToDict:
             message = {'code': responseToDict['code'], 'message': responseToDict['message'],
                        'status': 'error', 'id': [-1]}
@@ -296,7 +295,9 @@ class WfsPost(object):
                     # La transaction est déjà committée côté serveur.
                     # Les actions locales ont été appliquées (setActionsInTableBDUni),
                     # on vide l'editBuffer et on recharge la couche pour refléter l'état local.
-                    print("[WARNING] __synchronize failed: {}".format(str(e)))
+                    HttpRequest.logger.warning(
+                        "Post-commit synchronization failed (exception type=%s).",
+                        type(e).__name__)
                     if bNormalWfsPost:
                         self.__layer.rollBack()
                     self.__layer.reload()
@@ -344,7 +345,6 @@ class WfsPost(object):
             SQLiteManager.emptyTable(self.__layer.name())
 
         numrec = SQLiteManager.selectNumrecTableOfTables(self.__layer.name())
-        print("numrec for synchronize : {}".format(numrec))
         headers = {
             'Authorization': '{} {}'.format(self.__context.getTokenType(), self.__context.getTokenAccess())}
         parameters = {'databasename': self.__layer.databasename, 'layerName': self.__layer.name(),
@@ -369,13 +369,14 @@ class WfsPost(object):
             try:
                 maxNumrec = wfsGet.getMaxNumrec()
             except Exception as e:
-                print("[WARNING] __synchronize: getMaxNumrec failed: {}".format(str(e)))
+                HttpRequest.logger.warning(
+                    "Unable to retrieve max-numrec after transaction (exception type=%s).",
+                    type(e).__name__)
                 # Transaction OK côté serveur, mais on ne peut pas récupérer le nouveau watermark.
                 # On retourne le numrec actuel, l'utilisateur resynchronisera via le bouton "mettre à jour".
                 return numrec
 
         numrecmessage = wfsGet.gcmsGet(maxNumrec=maxNumrec)
-        print("numrecmessage : {}".format(numrecmessage))
         if 'error' in numrecmessage[1]:
             message = "Vos modifications ont bien été prises en compte mais la couche n'a pas pu être rechargée " \
                       "dans QGIS. Il faut la ré-importer. En cas de problème, veuillez contacter le gestionnaire " \

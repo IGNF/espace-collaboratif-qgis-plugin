@@ -14,12 +14,12 @@ class SQLiteManager(object):
     Classe permettant la gestion d'une base SQLite liée à un projet QGIS.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, databasePath=None) -> None:
         """
         Initialisation de la gestion d'une base SQLite avec son chemin complet.
         Par exemple : .../ProjetQGIS/monprojet_espaceco.sqlite
         """
-        self.__dbPath = SQLiteManager.getBaseSqlitePath()
+        self.__dbPath = databasePath or SQLiteManager.getBaseSqlitePath()
 
     @staticmethod
     def getCroquisForReport(noSignalement, croquisSelFeats) -> {}:
@@ -51,12 +51,12 @@ class SQLiteManager(object):
         return croquisSelFeats
 
     @staticmethod
-    def sqlite3Connect():
+    def sqlite3Connect(databasePath=None):
         """
         Etablit une connexion sécurisée avec la base SQLIte
         :return: la connexion sécurisée
         """
-        connection = sqlite3.connect(SQLiteManager.getBaseSqlitePath())
+        connection = sqlite3.connect(databasePath or SQLiteManager.getBaseSqlitePath())
         connection.enable_load_extension(True)
         connection.execute("SELECT load_extension('mod_spatialite')")
         return connection
@@ -486,49 +486,37 @@ class SQLiteManager(object):
             # Insert : ignoré - le serveur assigne l'identifiant, resynchronisation nécessaire
 
     # Insère un ou plusieurs enregistrements dans une table en fonction de la liste des attributs donnée en entrée
-    def insertRowsInTable(self, parameters, attributesRows) -> int:
+    def insertRowsInTable(self, parameters, attributesRows, task=None) -> int:
         totalRows = 0
         if len(attributesRows) == 0:
             return totalRows
         
         totalFeatures = len(attributesRows)
-        BATCH_SIZE = 1000  # Process 1000 features at a time to optimize memory and performance
-        
-        print("  [SQLite] Starting batch insertion of {} features (batch size: {})".format(
-            totalFeatures, BATCH_SIZE))
-        
-        wkt = Wkt(parameters)
-        connection = SQLiteManager.sqlite3Connect()
+        BATCH_SIZE = 1000
+
+        wkt = Wkt(parameters, parameters.get('transformContext'))
+        connection = SQLiteManager.sqlite3Connect(parameters.get('databasePath'))
         cur = connection.cursor()
-        
-        # Process in batches
-        batchNumber = 0
-        for i in range(0, totalFeatures, BATCH_SIZE):
-            batchNumber += 1
-            batch = attributesRows[i:i + BATCH_SIZE]
-            batchSize = len(batch)
-            
-            print("  [SQLite] Processing batch {}/{} ({} features)...".format(
-                batchNumber, 
-                (totalFeatures + BATCH_SIZE - 1) // BATCH_SIZE,
-                batchSize))
-            
-            # Insert batch
-            for attributesRow in batch:
-                columnsValues = self.__setColumnsValuesForInsert(attributesRow, parameters, wkt)
-                sql = "INSERT INTO {0} {1} VALUES {2}".format(  # nosec B608
-                    parameters['tableName'], columnsValues[0], columnsValues[1])
-                cur.execute(sql)
-                totalRows += 1
-            
-            # Commit after each batch to release memory and ensure data persistence
-            connection.commit()
-            print("  [SQLite] Batch {} committed. Progress: {}/{} features ({:.1f}%)".format(
-                batchNumber, totalRows, totalFeatures, (totalRows / totalFeatures * 100)))
-        
-        cur.close()
-        connection.close()
-        print("  [SQLite] Batch insertion completed. Total inserted: {} features".format(totalRows))
+        try:
+            for i in range(0, totalFeatures, BATCH_SIZE):
+                if task is not None and task.isCanceled():
+                    raise RuntimeError("Layer download was cancelled.")
+                batch = attributesRows[i:i + BATCH_SIZE]
+                for attributesRow in batch:
+                    if task is not None and task.isCanceled():
+                        raise RuntimeError("Layer download was cancelled.")
+                    columnsValues = self.__setColumnsValuesForInsert(attributesRow, parameters, wkt)
+                    sql = "INSERT INTO {0} {1} VALUES {2}".format(  # nosec B608
+                        parameters['tableName'], columnsValues[0], columnsValues[1])
+                    cur.execute(sql)
+                    totalRows += 1
+                connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            cur.close()
+            connection.close()
         return totalRows
 
     @staticmethod

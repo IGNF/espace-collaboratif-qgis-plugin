@@ -47,7 +47,6 @@ class ToolsReport(object):
         liste complète des champs depuis la base SQLite.
         """
         uri = self.__context.getUriDatabaseSqlite()
-        self.__logger.debug(uri.uri())
         maplayers = self.__context.getAllMapLayers()
         root = QgsProject.instance().layerTreeRoot()
         for table in PluginHelper.reportSketchLayersName:
@@ -230,28 +229,6 @@ class ToolsReport(object):
         crsSource = self.__context.mapCan.mapSettings().destinationCrs()
         crsTarget = QgsCoordinateReferenceSystem.fromEpsgId(cst.EPSGCRS4326)
         return QgsCoordinateTransform(crsSource, crsTarget, QgsProject.instance())
-
-    def setMapExtent(self, box) -> None:
-        """
-        Détermine les limites maximum de la zone de travail.
-        NOTE : non utilisée mais peut servir ;-)
-
-        :param box : bounding box
-        :type box: QgsRectangle
-        """
-        source_crs = QgsCoordinateReferenceSystem.fromEpsgId(cst.EPSGCRS4326)
-        mapCrs = self.__context.mapCan.mapSettings().destinationCrs()
-        psgCode = mapCrs.postgisSrid()
-        dest_crs = QgsCoordinateReferenceSystem.fromEpsgId(psgCode)
-        if not dest_crs.isValid():
-            return
-        transform = QgsCoordinateTransform(source_crs, dest_crs, QgsProject.instance())
-        new_box = transform.transformBoundingBox(box)
-
-        # distance pour le buffer : 10% de la distance minimale (hauteur ou largeur)
-        dist = min(new_box.width(), new_box.height()) * 0.1
-        # zoom sur la couche Signalement
-        self.__context.mapCan.setExtent(new_box.buffered(dist))
 
     def updateReportIntoSQLite(self, jsonResponse) -> None:
         """

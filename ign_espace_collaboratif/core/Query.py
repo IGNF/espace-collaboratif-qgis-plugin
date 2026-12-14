@@ -106,7 +106,7 @@ class Query(object):
         """
         self.__params['sort'] = ordering
 
-    def multiple(self) -> []:
+    def multiple(self, raise_on_error=False, task=None) -> []:
         """
         Enchaine les requêtes HTTP dans le cas d'une réponse à multiples pages.
 
@@ -118,11 +118,18 @@ class Query(object):
         # Filet de sécurité : écarte les doublons qui passeraient malgré le tri stable
         # (ex. retry réseau, latence proxy) sans perdre de signalements légitimes.
         seen_ids = set()
+        page_count = 0
         while True:
+            if task is not None and task.isCanceled():
+                raise RuntimeError("Layer retrieval was cancelled.")
             response = httpRequest.getNextResponse(self.__partOfUrl, self.__params)
             if response['status'] == 'error':
                 message += "[Query.multiple.getNextResponse] {0} : {1}".format(response['status'], response['reason'])
                 break
+            page_count += 1
+            if task is not None:
+                task.setDescription("Récupération des couches : page {}".format(page_count))
+                task.setProgress(100.0 * page_count / (page_count + 1))
             for dt in response['data']:
                 report_id = dt.get('id')
                 if report_id is not None and report_id in seen_ids:
@@ -143,6 +150,8 @@ class Query(object):
                 break
 
         if message != '':
+            if raise_on_error:
+                raise Exception(message)
             msgBox = QMessageBox()
             msgBox.setWindowTitle(cst.IGNESPACECO)
             msgBox.setIcon(QMessageBox.Icon.Warning)

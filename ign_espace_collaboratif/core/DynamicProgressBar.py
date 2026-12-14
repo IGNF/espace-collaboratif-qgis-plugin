@@ -1,6 +1,6 @@
 from qgis.PyQt.QtGui import QFontMetrics
 from qgis.PyQt.QtWidgets import QProgressBar, QLabel, QApplication
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, pyqtSlot
 from qgis.core import Qgis
 from qgis.utils import iface
 
@@ -64,6 +64,10 @@ class DynamicProgressBar(QProgressBar):
         self.label.setText(new_message)
         if iface is not None and iface.mainWindow() is not None:
             iface.mainWindow().repaint()
+
+    @pyqtSlot(float)
+    def setTaskProgress(self, value: float) -> None:
+        self.setValue(round(value))
 
     def close(self) -> None:
         """
