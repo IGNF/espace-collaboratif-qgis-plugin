@@ -1,4 +1,11 @@
-from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsGeometry, QgsWkbTypes
+from qgis.core import (
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsCoordinateTransformContext,
+    QgsProject,
+    QgsGeometry,
+    QgsWkbTypes,
+)
 
 
 class Wkt(object):
@@ -6,7 +13,7 @@ class Wkt(object):
     Traitement d'une géométrie au format WKT
     """
 
-    def __init__(self, parameters) -> None:
+    def __init__(self, parameters, transformContext=None) -> None:
         """
         Constructeur.
 
@@ -17,6 +24,7 @@ class Wkt(object):
         self.sridTarget = parameters['sridTarget']
         self.geometryName = parameters['geometryName']
         self.geometryType = parameters['geometryType']
+        self.transformContext = transformContext
         self.crsTransform = self.__setCoordinateTransform()
 
     def __setCoordinateTransform(self) -> QgsCoordinateTransform:
@@ -28,7 +36,12 @@ class Wkt(object):
         """
         crsSource = QgsCoordinateReferenceSystem.fromEpsgId(self.sridSource)
         crsTarget = QgsCoordinateReferenceSystem.fromEpsgId(self.sridTarget)
-        return QgsCoordinateTransform(crsSource, crsTarget, QgsProject.instance())
+        transform_context = self.transformContext
+        if transform_context is None:
+            transform_context = QgsProject.instance().transformContext()
+        elif not isinstance(transform_context, QgsCoordinateTransformContext):
+            raise TypeError("transformContext must be a QgsCoordinateTransformContext")
+        return QgsCoordinateTransform(crsSource, crsTarget, transform_context)
 
     def toGetGeometry(self, txtGeometry) -> str:
         """

@@ -8,6 +8,7 @@ from .Wkt import Wkt
 from .BBox import BBox
 from .HttpRequest import HttpRequest
 from . import Constantes as cst
+from .ancestor_field import FIELD_NAME as ANCESTOR_FIELD_NAME, get_ancestor
 
 
 class WfsPost(object):
@@ -43,6 +44,7 @@ class WfsPost(object):
         self.__filterName = filterName
         self.__isTableBduni = False
         self.__datasForPost = {}
+        self.__booleanFields = None
 
     def __initParametersLayer(self) -> int:
         """
@@ -140,10 +142,13 @@ class WfsPost(object):
 
         :return: nom attribut/valeur attribut
         """
+        booleanFields = self.__getBooleanFields()
         fieldsNameValue = {}
         for key, value in attributesChanged.items():
             field = feature.fields()[key]
             fieldName = field.name()
+            if fieldName == ANCESTOR_FIELD_NAME:
+                continue
             if value is None or value == qgis.core.NULL or value == "NULL":
                 # If the field has a NOT NULL constraint it is required: a NULL here is a spurious QGIS
                 # signal (e.g. ValueMap/ENUM widget init). Skip it to avoid a server constraint violation.
@@ -152,6 +157,8 @@ class WfsPost(object):
                 # Nullable field: user intentionally cleared it → send JSON null.
                 fieldsNameValue[fieldName] = None
                 continue
+            if fieldName in booleanFields:
+                value = self.__toBool(value)
             fieldsNameValue[fieldName] = value
         return fieldsNameValue
 
@@ -193,16 +200,39 @@ class WfsPost(object):
         
         :return: un dictionnaire contenant l'ensemble des noms/valeurs des attributs modifiés
         """
+        booleanFields = self.__getBooleanFields()
         fieldsNameValue = {}
         for field in feature.fields():
             fieldName = field.name()
-            if fieldName == cst.ID_SQLITE:
+            if fieldName == cst.ID_SQLITE or fieldName == ANCESTOR_FIELD_NAME:
                 continue
             fieldValue = feature.attribute(fieldName)
             if fieldValue is None or str(fieldValue) == "NULL":
                 continue
+            if fieldName in booleanFields:
+                fieldValue = self.__toBool(fieldValue)
             fieldsNameValue[fieldName] = fieldValue
         return fieldsNameValue
+
+    def __getBooleanFields(self) -> set:
+        """Colonnes booléennes de la couche (schéma SQLite local), en cache pour la durée du POST."""
+        if self.__booleanFields is None:
+            self.__booleanFields = SQLiteManager.getBooleanColumns(self.__layer.name())
+        return self.__booleanFields
+
+    @staticmethod
+    def __toBool(value):
+        """Convertit une valeur locale (0/1, '0'/'1', bool) en booléen pour l'API (colonne boolean serveur)."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        s = str(value).strip().lower()
+        if s in ('1', 'true', 't', 'vrai', 'oui'):
+            return True
+        if s in ('0', 'false', 'f', 'faux', 'non'):
+            return False
+        return value
 
     def __checkResponseTransactions(self, response) -> {}:
         """
@@ -223,7 +253,6 @@ class WfsPost(object):
         """
         message = ''
         responseToDict = json.loads(response.text)
-        print("responseToDict : {}".format(responseToDict))
         if 'code' in responseToDict:
             message = {'code': responseToDict['code'], 'message': responseToDict['message'],
                        'status': 'error', 'id': [-1]}
@@ -245,6 +274,12 @@ class WfsPost(object):
 
         :return: le statut et le message de fin de transaction
         """
+        for action in self.__datasForPost['actions']:
+            ancestorId = action['data'].pop(ANCESTOR_FIELD_NAME, None)
+            if action['state'] != 'Insert' or ancestorId is None or str(ancestorId) in ('', 'NULL'):
+                continue
+            if action.get('ancestor') in (None, '', 'NULL'):
+                action['ancestor'] = ancestorId
         print("Post_action : {}".format(json.dumps(self.__datasForPost)))
         headers = {'Authorization': '{} {}'.format(self.__context.getTokenType(), self.__context.getTokenAccess())}
         response = HttpRequest.makeHttpRequest(self.__url, proxies=self.__proxies, data=json.dumps(self.__datasForPost),
@@ -260,7 +295,9 @@ class WfsPost(object):
                     # La transaction est déjà committée côté serveur.
                     # Les actions locales ont été appliquées (setActionsInTableBDUni),
                     # on vide l'editBuffer et on recharge la couche pour refléter l'état local.
-                    print("[WARNING] __synchronize failed: {}".format(str(e)))
+                    HttpRequest.logger.warning(
+                        "Post-commit synchronization failed (exception type=%s).",
+                        type(e).__name__)
                     if bNormalWfsPost:
                         self.__layer.rollBack()
                     self.__layer.reload()
@@ -308,7 +345,6 @@ class WfsPost(object):
             SQLiteManager.emptyTable(self.__layer.name())
 
         numrec = SQLiteManager.selectNumrecTableOfTables(self.__layer.name())
-        print("numrec for synchronize : {}".format(numrec))
         headers = {
             'Authorization': '{} {}'.format(self.__context.getTokenType(), self.__context.getTokenAccess())}
         parameters = {'databasename': self.__layer.databasename, 'layerName': self.__layer.name(),
@@ -333,13 +369,14 @@ class WfsPost(object):
             try:
                 maxNumrec = wfsGet.getMaxNumrec()
             except Exception as e:
-                print("[WARNING] __synchronize: getMaxNumrec failed: {}".format(str(e)))
+                HttpRequest.logger.warning(
+                    "Unable to retrieve max-numrec after transaction (exception type=%s).",
+                    type(e).__name__)
                 # Transaction OK côté serveur, mais on ne peut pas récupérer le nouveau watermark.
                 # On retourne le numrec actuel, l'utilisateur resynchronisera via le bouton "mettre à jour".
                 return numrec
 
         numrecmessage = wfsGet.gcmsGet(maxNumrec=maxNumrec)
-        print("numrecmessage : {}".format(numrecmessage))
         if 'error' in numrecmessage[1]:
             message = "Vos modifications ont bien été prises en compte mais la couche n'a pas pu être rechargée " \
                       "dans QGIS. Il faut la ré-importer. En cas de problème, veuillez contacter le gestionnaire " \
@@ -492,7 +529,19 @@ class WfsPost(object):
             action = self.__setAction('Insert')
             action['data'].update(self.__setFieldsNameValue(feature))
             action['data'].update(self.__setPostGeometry(feature.geometry(), bBDUni))
+            self.__setAncestor(action, feature)
             self.__datasForPost['actions'].append(action)
+
+    def __setAncestor(self, action, feature) -> None:
+        """
+        Si l'objet inséré provient d'une découpe (plugin Outil_Decoupe_QGIS), ajoute le champ
+        'ancestor' à l'action 'Insert' avec le cleabs de l'objet d'origine, porté directement
+        par la feature dans un champ caché local (voir core/ancestor_field.py).
+        """
+        ancestorId = get_ancestor(feature)
+        if ancestorId is None:
+            return
+        action['ancestor'] = ancestorId
 
     def __pushChangedAttributeValues(self, changedAttributeValues) -> None:
         """
