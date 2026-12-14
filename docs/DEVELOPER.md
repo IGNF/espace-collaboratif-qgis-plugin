@@ -156,6 +156,14 @@ La CI exécute actuellement :
 - la création de l'archive installable et des fichiers de dépôt, puis la
   validation de l'archive, à chaque tag `v*` et à chaque release publiée.
 
+Le workflow [main.yml](../.github/workflows/main.yml) orchestre les workflows
+réutilisables [checks.yml](../.github/workflows/checks.yml),
+[package.yml](../.github/workflows/package.yml) et
+[publish.yml](../.github/workflows/publish.yml). Les trois contrôles de
+`checks.yml` s'exécutent en parallèle ; leur réussite est requise avant le
+packaging. Les noms des contrôles GitHub changent avec cette organisation :
+adapter les règles de protection de branche si elles les imposent.
+
 ```mermaid
 flowchart TD
     subgraph T["Déclencheurs"]
@@ -165,7 +173,7 @@ flowchart TD
         REL["Release GitHub publiée"]
     end
 
-    subgraph C["Contrôles en parallèle (tous les déclencheurs)"]
+    subgraph C["checks.yml : contrôles en parallèle (tous les déclencheurs)"]
         Q["quality<br/>actionlint + Ruff E9, F63, F7, F82"]
         B["bandit<br/>Bandit 1.9.4, bloquant si sévérité ET confiance ≥ medium"]
         QT["qt6-check<br/>pyqt5_to_pyqt6 sur copie temporaire + diff"]
@@ -178,13 +186,13 @@ flowchart TD
     B -.-> BR
     QT -. échec .-> QR
 
-    P["acceptance-package<br/>qgis-plugin-ci package + validation du ZIP<br/>(intégrité, racine, LICENSE, ressources, .ui, version, icône)"]
+    P["package.yml : acceptance-package<br/>qgis-plugin-ci package + validation du ZIP<br/>(intégrité, racine, LICENSE, ressources, .ui, version, icône)"]
     A[/"Artefact acceptance-&lt;tag&gt;<br/>ZIP + plugins.xml + plugins.xsl, 30 jours"/]
 
     Q & B & QT -->|"succès, uniquement tag v* ou release"| P
     P --> A
 
-    PUB["publish<br/>uniquement release non préversion"]
+    PUB["publish.yml : publish<br/>uniquement release non préversion"]
     GH["Assets de la release GitHub"]
     QGIS["Dépôt officiel plugins.qgis.org"]
 
