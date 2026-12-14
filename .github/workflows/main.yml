@@ -38,12 +38,80 @@ jobs:
       - name: Check Python syntax and critical errors
         run: ruff check --target-version py39 --select E9,F63,F7,F82 ign_espace_collaboratif
 
+  bandit:
+    name: Python security scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Bandit
+        run: python -m pip install bandit==1.9.4
+
+      - name: Scan plugin with Bandit
+        run: >-
+          bandit --recursive ign_espace_collaboratif
+          --severity-level medium
+          --confidence-level medium
+          --format json
+          --output bandit-report.json
+
+      - name: Upload Bandit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bandit-report
+          path: bandit-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  qt6-check:
+    name: PyQt6 compatibility
+    runs-on: ubuntu-latest
+    container:
+      image: registry.gitlab.com/oslandia/qgis/pyqgis-4-checker/pyqgis-qt-checker:latest
+      options: --user root
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check PyQt5 to PyQt6 compatibility
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          work_dir=$(mktemp -d)
+          trap 'rm -rf -- "$work_dir"' EXIT
+          cp -a ign_espace_collaboratif "$work_dir/"
+          pyqt5_to_pyqt6.py --logfile "$GITHUB_WORKSPACE/pyqt6_checker.log" \
+            "$work_dir/ign_espace_collaboratif/"
+          diff -qr ign_espace_collaboratif "$work_dir/ign_espace_collaboratif"
+
+      - name: Upload Qt6 checker report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pyqt6-checker-error-report
+          path: pyqt6_checker.log
+          if-no-files-found: warn
+          retention-days: 7
+
   acceptance-package:
     name: Build acceptance-test artifact
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
       github.event_name == 'release'
-    needs: quality
+    needs:
+      - quality
+      - bandit
+      - qt6-check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -64,7 +132,11 @@ jobs:
       - name: Package plugin
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: qgis-plugin-ci package "$VERSION" --disable-submodule-update
+          PLUGIN_REPO_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/
+        run: >-
+          qgis-plugin-ci package "$VERSION"
+          --plugin-repo-url "$PLUGIN_REPO_URL"
+          --disable-submodule-update
 
       - name: Validate installable package
         env:
@@ -78,6 +150,7 @@ jobs:
 
           version = sys.argv[1]
           root = "ign_espace_collaboratif"
+          plugin_path = Path(root)
           archive_path = Path(f"{root}.{version}.zip")
 
           if not archive_path.is_file():
@@ -89,14 +162,33 @@ jobs:
                   raise SystemExit(f"Corrupt file in package: {corrupt_file}")
 
               names = archive.namelist()
-              roots = {name.split("/", 1)[0] for name in names if "/" in name}
-              if roots != {root}:
-                  raise SystemExit(f"Unexpected package root directories: {roots}")
+              unexpected_paths = {
+                  name for name in names if not name.startswith(f"{root}/")
+              }
+              if unexpected_paths:
+                  raise SystemExit(
+                      f"Package contains files outside its plugin directory: "
+                      f"{unexpected_paths}"
+                  )
 
               required_files = {
                   f"{root}/__init__.py",
                   f"{root}/metadata.txt",
+                  f"{root}/LICENSE",
+                  f"{root}/resources_rc.py",
               }
+              for resource_dir in (plugin_path / "files", plugin_path / "images"):
+                  required_files.update(
+                      f"{root}/{path.relative_to(plugin_path).as_posix()}"
+                      for path in resource_dir.rglob("*")
+                      if path.is_file()
+                  )
+              required_files.update(
+                  f"{root}/{path.relative_to(plugin_path).as_posix()}"
+                  for path in (plugin_path / "gui").rglob("*.ui")
+                  if path.is_file()
+              )
+
               missing_files = required_files.difference(names)
               if missing_files:
                   raise SystemExit(f"Package is missing required files: {missing_files}")
@@ -105,6 +197,9 @@ jobs:
               metadata.read_string(archive.read(f"{root}/metadata.txt").decode("utf-8"))
               if metadata["general"]["version"] != version:
                   raise SystemExit("Packaged metadata version does not match the tag")
+              icon_path = metadata["general"].get("icon")
+              if not icon_path or f"{root}/{icon_path}" not in names:
+                  raise SystemExit("Packaged metadata icon is missing from the archive")
 
           print(f"Validated {archive_path}")
           PY
@@ -113,7 +208,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-${{ github.ref_name }}
-          path: ign_espace_collaboratif.${{ steps.version.outputs.version }}.zip
+          path: |
+            ign_espace_collaboratif.${{ steps.version.outputs.version }}.zip
+            plugins.xml
+            plugins.xsl
           if-no-files-found: error
           retention-days: 30
 
@@ -122,6 +220,7 @@ jobs:
     if: github.event_name == 'release' && !github.event.release.prerelease
     needs:
       - quality
+      - bandit
       - acceptance-package
     runs-on: ubuntu-latest
     permissions:
@@ -130,25 +229,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Download validated release assets
+        uses: actions/download-artifact@v4
         with:
-          python-version: "3.12"
+          name: acceptance-${{ github.ref_name }}
+          path: release-assets
 
-      - name: Install QGIS Plugin CI
-        run: python -m pip install qgis-plugin-ci==2.11.1
-
-      - name: Extract version from tag
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-
-      - name: Publish plugin to GitHub and the official QGIS repository
+      - name: Attach validated assets to the GitHub release
         run: |
-          qgis-plugin-ci release "$VERSION" \
-            --release-tag "$GITHUB_REF_NAME" \
-            --github-token "$GITHUB_TOKEN" \
-            --osgeo-token "$OSGEO_TOKEN" \
-            --create-plugin-repo \
-            --disable-submodule-update
+          gh release upload "$GITHUB_REF_NAME" \
+            "release-assets/ign_espace_collaboratif.${GITHUB_REF_NAME#v}.zip" \
+            release-assets/plugins.xml \
+            release-assets/plugins.xsl \
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish validated archive to the official QGIS repository
+        env:
           OSGEO_TOKEN: ${{ secrets.OSGEO_TOKEN }}
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            "https://plugins.qgis.org/plugins/api/ign_espace_collaboratif/version/add/" \
+            --header "Authorization: Bearer ${OSGEO_TOKEN}" \
+            --form "auto_approve_after_scan=true" \
+            --form "package=@release-assets/ign_espace_collaboratif.${GITHUB_REF_NAME#v}.zip"

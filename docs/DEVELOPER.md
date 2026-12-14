@@ -129,12 +129,78 @@ La CI exécute actuellement :
 
 - une vérification Ruff ciblée des erreurs de syntaxe et erreurs critiques Python ;
 - `actionlint` pour vérifier les workflows GitHub Actions ;
-- la création et la validation de l'archive installable à chaque tag `v*`.
+- un scan Bandit du code Python du plugin, bloquant pour les alertes de sévérité
+  moyenne ou élevée dont la confiance est moyenne ou élevée ;
+- un contrôle statique de compatibilité PyQt6 avec le vérificateur d'Oslandia,
+  comme dans Géoplateforme ;
+- la création de l'archive installable et des fichiers de dépôt, puis la
+  validation de l'archive, à chaque tag `v*` et à chaque release publiée.
 
-L'archive de chaque tag est publiée comme artefact GitHub Actions `acceptance-<tag>`,
-téléchargeable pendant 30 jours pour les tests d'acceptation. Les tests unitaires
-et les tests PyQGIS ne sont pas encore configurés ; leur périmètre et leur
-environnement cible restent à définir. Le plugin annonce QGIS 3.44 à 4.99 :
+```mermaid
+flowchart TD
+    subgraph T["Déclencheurs"]
+        PR["Pull request vers main"]
+        PM["Push sur main"]
+        TAG["Push d'un tag v*"]
+        REL["Release GitHub publiée"]
+    end
+
+    subgraph C["Contrôles en parallèle (tous les déclencheurs)"]
+        Q["quality<br/>actionlint + Ruff E9, F63, F7, F82"]
+        B["bandit<br/>Bandit 1.9.4, bloquant si sévérité ET confiance ≥ medium"]
+        QT["qt6-check<br/>pyqt5_to_pyqt6 sur copie temporaire + diff"]
+    end
+
+    BR[/"Artefact bandit-report.json<br/>30 jours, toujours"/]
+    QR[/"Artefact pyqt6-checker-error-report<br/>7 jours, si échec"/]
+
+    PR & PM & TAG & REL --> Q & B & QT
+    B -.-> BR
+    QT -. échec .-> QR
+
+    P["acceptance-package<br/>qgis-plugin-ci package + validation du ZIP<br/>(intégrité, racine, LICENSE, ressources, .ui, version, icône)"]
+    A[/"Artefact acceptance-&lt;tag&gt;<br/>ZIP + plugins.xml + plugins.xsl, 30 jours"/]
+
+    Q & B & QT -->|"succès, uniquement tag v* ou release"| P
+    P --> A
+
+    PUB["publish<br/>uniquement release non préversion"]
+    GH["Assets de la release GitHub"]
+    QGIS["Dépôt officiel plugins.qgis.org"]
+
+    A -->|"artefact du même run"| PUB
+    PUB --> GH
+    PUB --> QGIS
+```
+
+Une version éditable de ce schéma est disponible dans
+[ci-pipeline.drawio](ci-pipeline.drawio).
+
+Pour une pull request ou un push sur `main`, seuls les trois contrôles sont
+exécutés. Un tag `v*` produit en plus l'artefact d'acceptation. Une release
+publiée reconstruit et valide l'archive dans son propre run ; seule une release
+stable déclenche la publication. Aucun test unitaire ou PyQGIS n'est encore
+exécuté.
+
+Bandit utilise une version figée et ne nécessite ni QGIS ni accès aux API IGN.
+Le rapport JSON filtré selon ce seuil est conservé pendant 30 jours dans
+l'artefact `bandit-report`, y compris si le scan détecte des alertes bloquantes.
+Le packaging et la publication attendent la réussite du scan. Les éventuelles
+alertes existantes doivent être examinées ; aucune baseline ni exclusion globale
+n'est ajoutée pour les masquer.
+
+Le vérificateur Qt6 travaille sur une copie temporaire du plugin. Si le contrôle
+échoue ou si la migration modifie la copie, le packaging et la publication sont
+bloqués. Le rapport `pyqt6-checker-error-report`, lorsqu'il est généré, est
+disponible pendant 7 jours. Ce contrôle ne remplace pas un test sous QGIS avec Qt6.
+
+L'archive, `plugins.xml` et `plugins.xsl` sont publiés comme artefact GitHub Actions
+`acceptance-<tag>`, téléchargeable pendant 30 jours pour les tests d'acceptation.
+Pour une release stable, le job de publication télécharge l'artefact validé
+dans le même run, l'attache à la release GitHub et l'envoie au dépôt officiel
+QGIS, sans reconstruire l'archive entre validation et publication. Les tests
+unitaires et les tests PyQGIS ne sont pas encore configurés ; leur périmètre et
+leur environnement cible restent à définir. Le plugin annonce QGIS 3.44 à 4.99 :
 l'image QGIS 3.40 utilisée par d'autres projets ne valide pas cette compatibilité.
 
 La publication vers le dépôt officiel QGIS est réservée aux releases GitHub
