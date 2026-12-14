@@ -1,5 +1,5 @@
 import os
-from qgis.core import Qgis
+from qgis.core import Qgis, QgsTask
 from qgis.PyQt.QtWidgets import QDialogButtonBox, QTableWidget
 from qgis.PyQt import QtCore, QtWidgets, uic
 from ..PluginHelper import PluginHelper
@@ -221,7 +221,6 @@ class FormChargerGuichet(QtWidgets.QDialog, FORM_CLASS):
         """
         L'utilisateur a cliqué sur le bouton Enregistrer pour lancer l'import des couches sélectionnées dans la carte.
         """
-        self.accept()
         layersQGIS = []
         layersChecked = [self.__getLayersSelected(self.tableWidgetFondsGeoservices, 2),
                          self.__getLayersSelected(self.tableWidgetMonGuichet, 2)]
@@ -234,24 +233,55 @@ class FormChargerGuichet(QtWidgets.QDialog, FORM_CLASS):
                         self.__selectedlayers.append(layer)
                         break
 
-        # Si simple() lève une exception (ex. HTTP 401/500), la couche fautive est ignorée sans bloquer l'import des autres.
-        loadedLayers = []
-        for layer in layersQGIS:
-            try:
-                self.__community.loadLayerDetails(layer)
-                loadedLayers.append(layer)
-            except Exception as e:
+        self.accept()
+
+        def load_details(task):
+            loaded_layers = []
+            failed_layers = []
+            for index, layer in enumerate(layersQGIS):
+                if task.isCanceled():
+                    break
+                try:
+                    self.__community.loadLayerDetails(layer)
+                    loaded_layers.append(layer)
+                except Exception as e:
+                    failed_layers.append((layer.name(), type(e).__name__))
+                task.setProgress((index + 1) * 100.0 / max(len(layersQGIS), 1))
+            return loaded_layers, failed_layers
+
+        def details_finished(exception, result=None):
+            if task.isCanceled():
+                return
+            if exception:
                 self.__logger.error(
-                    "FormChargerGuichet.__save : échec du chargement des détails de la couche '{}' : {}".format(
-                        layer.name(), e))
+                    "Layer details task failed (exception type=%s).", type(exception).__name__)
+                self.__context.iface.messageBar().pushMessage(
+                    "Erreur",
+                    "Impossible de récupérer les détails des couches sélectionnées.",
+                    level=Qgis.MessageLevel.Critical,
+                    duration=8)
+                return
+
+            if result is None:
+                return
+            loaded_layers, failed_layers = result
+            for layer_name, error_type in failed_layers:
+                self.__logger.warning(
+                    "Unable to load details for layer '%s' (exception type=%s).",
+                    layer_name, error_type)
                 self.__context.iface.messageBar().pushMessage(
                     "Attention",
                     "Impossible de charger les détails de la couche « {} ». Elle ne sera pas importée.".format(
-                        layer.name()),
+                        layer_name),
                     level=Qgis.MessageLevel.Warning,
                     duration=5)
-        # Téléchargement et import des couches chargées avec succès
-        self.__doImport(loadedLayers)
+            self.__doImport(loaded_layers)
+
+        task = QgsTask.fromFunction(
+            "Récupération des détails des couches",
+            load_details,
+            on_finished=details_finished)
+        self.__context.registerBackgroundTask(task)
 
     def __doImport(self, selectedLayers) -> None:
         """
