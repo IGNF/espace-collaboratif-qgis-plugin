@@ -11,7 +11,7 @@ name=IGN_Espace_Collaboratif
 qgisMinimumVersion=3.44
 qgisMaximumVersion=4.99
 description=IGN reporting and contribution service, plugin QGIS4
-version=5.2.3
+version=5.2.4
 author=IGN
 email=melanie.mortier@ign.fr
 license=GNU AGPL v3
@@ -25,10 +25,11 @@ repository=https://github.com/IGNF/espace-collaboratif-qgis-plugin
 # Recommended items:
 
 # Optional items:
-date=2026-11-25
+date=2026-12-15
 
 # Uncomment the following line and add your changelog:
 changelog=
+    5.2.4 - Correction du bug de style ; téléchargement des couches WFS via QgsTask avec suivi de progression et possibilité d'annulation
     5.2.3 - Correction des statistiques et du filtre administrateur avec les noms d'utilisateur numériques ; conservation des Z existants lors des créations et modifications BDUni ; envoi des transactions POST et déplacements PATCH avec Content-Type: application/json
     5.2.2 - Ajout du champ Groupe dans la table des signalements, retour compatibilité 3.44.X ; chargement direct des icônes depuis images/ sans recompilation du fichier QRC
     5.2.1 - correction enum Qt6
