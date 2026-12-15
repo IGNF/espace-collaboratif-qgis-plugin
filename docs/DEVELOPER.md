@@ -145,21 +145,16 @@ Géré par `SQLiteManager` :
 
 ## Tests
 
-La CI exécute actuellement :
+Répertoire : `test/`
 
-- une vérification Ruff ciblée des erreurs de syntaxe et erreurs critiques Python ;
-- `actionlint` pour vérifier les workflows GitHub Actions ;
-- la création et la validation de l'archive installable à chaque tag `v*`.
+| Fichier | Contenu |
+|---|---|
+| `test_init.py` | Validation des champs obligatoires de `metadata.txt` (name, version, author, email, qgisMinimumVersion…) |
 
-L'archive de chaque tag est publiée comme artefact GitHub Actions `acceptance-<tag>`,
-téléchargeable pendant 30 jours pour les tests d'acceptation. Les tests unitaires
-et les tests PyQGIS ne sont pas encore configurés ; leur périmètre et leur
-environnement cible restent à définir. Le plugin annonce QGIS 3.44 à 4.99 :
-l'image QGIS 3.40 utilisée par d'autres projets ne valide pas cette compatibilité.
-
-La publication vers le dépôt officiel QGIS est réservée aux releases GitHub
-publiées qui ne sont pas des préversions. Une release stable est publiée
-uniquement après la réussite des contrôles et de la validation de l'archive.
+Lancer les tests :
+```bash
+python -m unittest test.test_init.TestInit.test_read_init
+```
 
 ---
 
