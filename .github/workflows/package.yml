@@ -1,0 +1,112 @@
+name: Acceptance package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance-package:
+    name: Build acceptance-test artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install QGIS Plugin CI
+        run: python -m pip install qgis-plugin-ci==2.11.1
+
+      - name: Extract version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Package plugin
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PLUGIN_REPO_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/
+        run: >-
+          qgis-plugin-ci package "$VERSION"
+          --plugin-repo-url "$PLUGIN_REPO_URL"
+          --disable-submodule-update
+
+      - name: Validate installable package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python - "$VERSION" <<'PY'
+          import configparser
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          version = sys.argv[1]
+          root = "ign_espace_collaboratif"
+          plugin_path = Path(root)
+          archive_path = Path(f"{root}.{version}.zip")
+
+          if not archive_path.is_file():
+              raise SystemExit(f"Expected package was not created: {archive_path}")
+
+          with zipfile.ZipFile(archive_path) as archive:
+              corrupt_file = archive.testzip()
+              if corrupt_file:
+                  raise SystemExit(f"Corrupt file in package: {corrupt_file}")
+
+              names = archive.namelist()
+              unexpected_paths = {
+                  name for name in names if not name.startswith(f"{root}/")
+              }
+              if unexpected_paths:
+                  raise SystemExit(
+                      f"Package contains files outside its plugin directory: "
+                      f"{unexpected_paths}"
+                  )
+
+              required_files = {
+                  f"{root}/__init__.py",
+                  f"{root}/metadata.txt",
+                  f"{root}/LICENSE"
+              }
+              for resource_dir in (plugin_path / "files", plugin_path / "images"):
+                  required_files.update(
+                      f"{root}/{path.relative_to(plugin_path).as_posix()}"
+                      for path in resource_dir.rglob("*")
+                      if path.is_file()
+                  )
+              required_files.update(
+                  f"{root}/{path.relative_to(plugin_path).as_posix()}"
+                  for path in (plugin_path / "gui").rglob("*.ui")
+                  if path.is_file()
+              )
+
+              missing_files = required_files.difference(names)
+              if missing_files:
+                  raise SystemExit(f"Package is missing required files: {missing_files}")
+
+              metadata = configparser.ConfigParser()
+              metadata.read_string(archive.read(f"{root}/metadata.txt").decode("utf-8"))
+              if metadata["general"]["version"] != version:
+                  raise SystemExit("Packaged metadata version does not match the tag")
+              icon_path = metadata["general"].get("icon")
+              if not icon_path or f"{root}/{icon_path}" not in names:
+                  raise SystemExit("Packaged metadata icon is missing from the archive")
+
+          print(f"Validated {archive_path}")
+          PY
+
+      - name: Upload acceptance-test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-${{ github.ref_name }}
+          path: |
+            ign_espace_collaboratif.${{ steps.version.outputs.version }}.zip
+            plugins.xml
+            plugins.xsl
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,46 @@
+name: Publish stable release
+
+on:
+  workflow_call:
+    secrets:
+      OSGEO_TOKEN:
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish stable release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download validated release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: acceptance-${{ github.ref_name }}
+          path: release-assets
+
+      - name: Attach validated assets to the GitHub release
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            "release-assets/ign_espace_collaboratif.${GITHUB_REF_NAME#v}.zip" \
+            release-assets/plugins.xml \
+            release-assets/plugins.xsl \
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish validated archive to the official QGIS repository
+        env:
+          OSGEO_TOKEN: ${{ secrets.OSGEO_TOKEN }}
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            "https://plugins.qgis.org/plugins/api/ign_espace_collaboratif/version/add/" \
+            --header "Authorization: Bearer ${OSGEO_TOKEN}" \
+            --form "auto_approve_after_scan=true" \
+            --form "package=@release-assets/ign_espace_collaboratif.${GITHUB_REF_NAME#v}.zip"

@@ -1,0 +1,94 @@
+name: CI checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Static checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Lint GitHub Actions workflows
+        uses: raven-actions/actionlint@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: python -m pip install ruff==0.17.6
+
+      - name: Check Python syntax and critical errors
+        run: ruff check --target-version py39 --select E9,F63,F7,F82 ign_espace_collaboratif
+
+  bandit:
+    name: Python security scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Bandit
+        run: python -m pip install bandit==1.9.4
+
+      - name: Scan plugin with Bandit
+        run: >-
+          bandit --recursive ign_espace_collaboratif
+          --severity-level medium
+          --confidence-level medium
+          --format json
+          --output bandit-report.json
+
+      - name: Upload Bandit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bandit-report
+          path: bandit-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  qt6-check:
+    name: PyQt6 compatibility
+    runs-on: ubuntu-latest
+    container:
+      image: registry.gitlab.com/oslandia/qgis/pyqgis-4-checker/pyqgis-qt-checker:latest
+      options: --user root
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check PyQt5 to PyQt6 compatibility
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          work_dir=$(mktemp -d)
+          trap 'rm -rf -- "$work_dir"' EXIT
+          cp -a ign_espace_collaboratif "$work_dir/"
+          pyqt5_to_pyqt6.py --logfile "$GITHUB_WORKSPACE/pyqt6_checker.log" \
+            "$work_dir/ign_espace_collaboratif/"
+          diff -qr ign_espace_collaboratif "$work_dir/ign_espace_collaboratif"
+
+      - name: Upload Qt6 checker report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pyqt6-checker-error-report
+          path: pyqt6_checker.log
+          if-no-files-found: warn
+          retention-days: 7
