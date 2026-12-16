@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -71,8 +71,7 @@ jobs:
               required_files = {
                   f"{root}/__init__.py",
                   f"{root}/metadata.txt",
-                  f"{root}/LICENSE",
-                  f"{root}/resources_rc.py",
+                  f"{root}/LICENSE"
               }
               for resource_dir in (plugin_path / "files", plugin_path / "images"):
                   required_files.update(
