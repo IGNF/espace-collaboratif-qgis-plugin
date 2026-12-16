@@ -10,6 +10,13 @@ et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
 ### Corrigé
 - Chargement de SpatiaLite par chemin absolu dans le bundle QGIS sous macOS lorsque le chargement par nom échoue (#270).
+## [5.2.4] - 2026-12-15
+
+### Modifié
+- Exécution du téléchargement des couches WFS via `QgsTask`, avec suivi de la progression et possibilité d'annulation.
+
+### Corrigé
+- Correction du bug de style.
 
 ## [5.2.3] - 2026-11-25
 
